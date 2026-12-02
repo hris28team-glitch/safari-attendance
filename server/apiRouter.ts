@@ -2,7 +2,14 @@ import 'dotenv/config';
 import express from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
 import crypto from 'node:crypto';
-import { createClient, type SupabaseClient, type User } from '@supabase/supabase-js';
+import type { SupabaseClient, User } from '@supabase/supabase-js';
+import {
+  getBuildMetadata,
+  getSupabaseAdmin,
+  getSupabaseConfig,
+} from './supabaseConfig.ts';
+
+export { getSupabaseAdmin, getSupabaseConfig };
 
 export const TIMEZONE = 'Africa/Cairo';
 export const BOOTSTRAPPED_ADMIN_EMAIL = 'hr.kmlco@gmail.com';
@@ -34,86 +41,66 @@ if (typeof cleanupInterval.unref === 'function') {
   cleanupInterval.unref();
 }
 
-export function normalizeSupabaseUrl(raw?: string): string {
-  if (!raw) return '';
-  const cleaned = raw.trim().replace(/\/rest\/v1\/?$/i, '').replace(/\/+$/, '');
-  if (!/^https?:\/\/[a-z0-9.-]+\.[a-z]{2,}/i.test(cleaned)) {
-    return '';
-  }
-  return cleaned;
-}
-
-export function getSupabaseConfig() {
-  const urlCandidates = [
-    process.env.SUPABASE_URL,
-    process.env.VITE_SUPABASE_URL,
-    process.env.NEXT_PUBLIC_SUPABASE_URL,
-    process.env.PUBLIC_SUPABASE_URL,
-  ];
-  const url = urlCandidates.map(normalizeSupabaseUrl).find((u) => u.length > 0) || '';
-  const publishableKey = (
-    process.env.SUPABASE_PUBLISHABLE_KEY ||
-    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
-    process.env.VITE_SUPABASE_ANON_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    ''
-  ).trim();
-  const secretKey = (
-    process.env.SUPABASE_SECRET_KEY ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.SUPABASE_SERVICE_KEY ||
-    ''
-  ).trim();
-
-  const missingClient: string[] = [];
-  if (!url) missingClient.push('SUPABASE_URL (أو VITE_SUPABASE_URL)');
-  if (!publishableKey) {
-    missingClient.push('SUPABASE_PUBLISHABLE_KEY (أو VITE_SUPABASE_PUBLISHABLE_KEY / SUPABASE_ANON_KEY)');
-  }
-
-  const missingServer: string[] = [...missingClient];
-  if (!secretKey) {
-    missingServer.push('SUPABASE_SECRET_KEY (أو SUPABASE_SERVICE_ROLE_KEY)');
-  }
-
-  return {
-    url,
-    publishableKey,
-    secretKey,
-    enabled: Boolean(url && secretKey),
-    clientConfigured: Boolean(url && publishableKey),
-    missingClient,
-    missing: missingServer,
-  };
-}
-
-let cachedSupabaseAdmin: SupabaseClient | null = null;
-let cachedSupabaseKeySignature = '';
-
-export function getSupabaseAdmin(): SupabaseClient | null {
-  const cfg = getSupabaseConfig();
-  if (!cfg.enabled) return null;
-  const sig = `${cfg.url}|${cfg.secretKey}`;
-  if (!cachedSupabaseAdmin || cachedSupabaseKeySignature !== sig) {
-    cachedSupabaseAdmin = createClient(cfg.url, cfg.secretKey, {
-      auth: {
-        persistSession: false,
-        autoRefreshToken: false,
-      },
-    });
-    cachedSupabaseKeySignature = sig;
-  }
-  return cachedSupabaseAdmin;
-}
-
 export async function checkSupabaseTablesReady(
   sb: SupabaseClient
-): Promise<{ ready: boolean; error?: string }> {
-  const { error } = await sb.from('attendance_settings').select('id').limit(1);
-  if (!error) return { ready: true };
-  return { ready: false, error: `${error.code || 'ERR'}: ${error.message}` };
+): Promise<{
+  ready: boolean;
+  error?: string;
+  category?: 'invalid_credentials' | 'permission_denied' | 'network_error' | 'schema_missing' | 'unknown';
+}> {
+  try {
+    const { error } = await sb.from('attendance_settings').select('id').limit(1);
+    if (!error) return { ready: true };
+    const msg = (error.message || '').toLowerCase();
+    let category: 'invalid_credentials' | 'permission_denied' | 'network_error' | 'schema_missing' | 'unknown' = 'unknown';
+    if (msg.includes('invalid api key') || msg.includes('jwt')) {
+      category = 'invalid_credentials';
+    } else if (error.code === '42501') {
+      category = 'permission_denied';
+    } else if (error.code === '42P01' || msg.includes('does not exist')) {
+      category = 'schema_missing';
+    } else if (msg.includes('fetch failed') || msg.includes('network')) {
+      category = 'network_error';
+    }
+    return { ready: false, error: `${error.code || 'ERR'}: ${error.message}`, category };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Network error';
+    return { ready: false, error: msg, category: 'network_error' };
+  }
+}
+
+async function probePublicSupabaseGateway(url: string, publishableKey: string): Promise<{
+  reachable: boolean;
+  category?: 'ok' | 'invalid_credentials' | 'network_error';
+  error?: string;
+}> {
+  try {
+    const resp = await fetch(`${url}/auth/v1/health`, {
+      headers: { apikey: publishableKey },
+      signal: AbortSignal.timeout(3000),
+    });
+    if (resp.ok) {
+      return { reachable: true, category: 'ok' };
+    }
+    if (resp.status === 401 || resp.status === 403) {
+      return {
+        reachable: false,
+        category: 'invalid_credentials',
+        error: `Publishable/Anon Key rejected by Supabase Auth gateway (HTTP ${resp.status}).`,
+      };
+    }
+    return {
+      reachable: false,
+      category: 'network_error',
+      error: `Supabase gateway returned HTTP ${resp.status}.`,
+    };
+  } catch (err) {
+    return {
+      reachable: false,
+      category: 'network_error',
+      error: err instanceof Error ? err.message : 'Network timeout connecting to Supabase.',
+    };
+  }
 }
 
 function getClientIp(req: Request): string {
@@ -388,21 +375,57 @@ export function createApiApp(options?: HealthDiagnosticsProvider): Express {
 
   app.get('/api/health', async (_req: Request, res: Response) => {
     const cfg = getSupabaseConfig();
+    const build = getBuildMetadata();
     const sb = getSupabaseAdmin();
-    const tableCheck = sb
-      ? await checkSupabaseTablesReady(sb)
-      : { ready: false, error: 'Server secret key not configured.' };
+
+    let databaseConnected = false;
+    let tablesReady = false;
+    let databaseError: string | undefined;
+    let connectivityCategory: string = 'not_configured';
+
+    if (sb) {
+      const tableCheck = await checkSupabaseTablesReady(sb);
+      tablesReady = tableCheck.ready;
+      databaseConnected = tableCheck.ready;
+      connectivityCategory = tableCheck.ready ? 'ok' : tableCheck.category || 'unknown';
+      if (!tableCheck.ready) {
+        databaseError = tableCheck.error;
+      }
+    } else if (cfg.clientConfigured) {
+      const probe = await probePublicSupabaseGateway(cfg.url, cfg.publishableKey);
+      databaseConnected = probe.reachable;
+      connectivityCategory = probe.category || 'unknown';
+      if (!probe.reachable) {
+        databaseError = probe.error;
+      }
+    }
+
     const extra = options?.getExtraHealth ? await options.getExtraHealth() : {};
+    const appOk = cfg.clientConfigured && databaseConnected && (!cfg.serverAdminEnabled || tablesReady);
+
     res.json({
-      ok: cfg.clientConfigured && (!cfg.enabled || tableCheck.ready),
+      ok: appOk,
+      status: appOk ? 'healthy' : cfg.clientConfigured ? 'degraded' : 'misconfigured',
       timezone: TIMEZONE,
       provider: 'supabase',
       configured: cfg.clientConfigured,
-      serverAdminEnabled: cfg.enabled,
+      configStatus: cfg.status,
+      hasSupabaseUrl: cfg.hasUrl,
+      supabaseUrlValid: cfg.urlValid,
+      hasPublishableKey: cfg.hasPublishableKey,
+      publishableKeyValid: cfg.publishableKeyValid,
+      hasSecretKey: cfg.hasSecretKey,
+      serverAdminEnabled: cfg.serverAdminEnabled,
+      databaseConnected,
+      connectivityCategory,
+      tablesReady,
+      tablesError: databaseError,
       missingClient: cfg.missingClient.length > 0 ? cfg.missingClient : undefined,
       missing: cfg.missing.length > 0 ? cfg.missing : undefined,
-      tablesReady: tableCheck.ready,
-      tablesError: tableCheck.ready ? undefined : tableCheck.error,
+      validationErrors: cfg.validationErrors.length > 0 ? cfg.validationErrors : undefined,
+      version: build.version,
+      runtime: build.runtime,
+      vercelEnv: build.vercelEnv,
       ...extra,
     });
   });
@@ -413,19 +436,26 @@ export function createApiApp(options?: HealthDiagnosticsProvider): Express {
     if (cfg.clientConfigured) {
       return res.json({
         configured: true,
+        status: 'ok',
         provider: 'supabase',
         supabaseUrl: cfg.url,
         supabasePublishableKey: cfg.publishableKey,
-        serverAdminEnabled: cfg.enabled,
-        missingServer: cfg.enabled ? undefined : cfg.missing,
+        serverAdminEnabled: cfg.serverAdminEnabled,
+        missingServer: cfg.serverAdminEnabled ? undefined : cfg.missing,
       });
     }
-    const missingLabel = cfg.missingClient.join(' ، ');
+
     return res.status(503).json({
       configured: false,
+      status: cfg.status,
       provider: 'supabase',
-      missing: cfg.missingClient,
-      error: `متغيرات اتصال Supabase غير مكتملة على الخادم. يرجى إضافة: ${missingLabel}`,
+      hasSupabaseUrl: cfg.hasUrl,
+      supabaseUrlValid: cfg.urlValid,
+      hasPublishableKey: cfg.hasPublishableKey,
+      publishableKeyValid: cfg.publishableKeyValid,
+      missing: cfg.missingClient.length > 0 ? cfg.missingClient : undefined,
+      validationErrors: cfg.validationErrors.length > 0 ? cfg.validationErrors : undefined,
+      error: cfg.diagnosticMessage,
     });
   });
 

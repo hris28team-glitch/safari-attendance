@@ -152,6 +152,16 @@ function mapUserProfile(row: Record<string, unknown>): UserProfile {
 
 function mapSupabaseAuthError(err: { message?: string; code?: string } | null | undefined): AuthActionError {
   const msg = (err?.message || '').toLowerCase();
+  if (msg.includes('invalid api key') || msg.includes('apikey')) {
+    return new AuthActionError(
+      'مفتاح اتصال Supabase (Publishable/Anon Key) مرفوض أو غير صالح. يرجى التحقق من القيمة في إعدادات البيئة.'
+    );
+  }
+  if (msg.includes('failed to fetch') || msg.includes('networkerror') || msg.includes('fetch')) {
+    return new AuthActionError(
+      'تعذر الوصول إلى خادم Supabase (خطأ شبكة أو رابط مشروع غير قابل للوصول).'
+    );
+  }
   if (msg.includes('email not confirmed') || msg.includes('not confirmed')) {
     return new AuthActionError(
       'البريد الإلكتروني غير مؤكد بعد. يرجى فتح رابط التفعيل المرسل إلى بريدك الإلكتروني أو إعادة إرسال رابط جديد.',
@@ -162,7 +172,7 @@ function mapSupabaseAuthError(err: { message?: string; code?: string } | null | 
     return new AuthActionError('هذا البريد الإلكتروني مسجل بالفعل. يرجى تسجيل الدخول أو استعادة كلمة المرور.');
   }
   if (msg.includes('invalid login credentials') || msg.includes('invalid credentials')) {
-    return new AuthActionError('البريد الإلكتروني أو كلمة المرور غير صحيحة.');
+    return new AuthActionError('بيانات الدخول غير صحيحة (البريد الإلكتروني أو كلمة المرور).');
   }
   if (msg.includes('password') && (msg.includes('at least') || msg.includes('weak') || msg.includes('characters'))) {
     return new AuthActionError('كلمة المرور ضعيفة جداً؛ يجب أن تتكون من 6 أحرف على الأقل.');
@@ -184,13 +194,23 @@ function mapSupabaseDbError(
   fallback: string
 ): Error {
   if (!err) return new Error(fallback);
+  const msg = (err.message || '').toLowerCase();
+  if (msg.includes('invalid api key')) {
+    return new Error('مفتاح اتصال Supabase مرفوض من الخادم (Invalid API Key).');
+  }
+  if (msg.includes('failed to fetch') || msg.includes('network')) {
+    return new Error('تعذر الاتصال بقاعدة بيانات Supabase بسبب خطأ في الشبكة.');
+  }
   if (err.code === '23505') {
     return new Error('يوجد سجل مطابق مسجل بنفس القيمة مسبقاً.');
   }
-  if (err.code === '42501' || (err.message || '').toLowerCase().includes('row-level security')) {
-    return new Error('ليس لديك الصلاحية اللازمة لتنفيذ هذا الإجراء (RLS).');
+  if (msg.includes('row-level security')) {
+    return new Error('مرفوض بواسطة سياسة أمان الصفوف (RLS Policy): لا تملك صلاحية على هذا السجل.');
   }
-  if ((err.message || '').toLowerCase().includes('jwt')) {
+  if (err.code === '42501' || msg.includes('permission denied')) {
+    return new Error('خطأ في صلاحيات قاعدة البيانات (Database Permission Denied 42501).');
+  }
+  if (msg.includes('jwt')) {
     return new Error('انتهت صلاحية جلسة الدخول. يرجى تسجيل الدخول مجدداً.');
   }
   return new Error(err.message || fallback);
