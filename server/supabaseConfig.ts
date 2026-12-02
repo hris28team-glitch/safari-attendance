@@ -345,6 +345,8 @@ export function getSupabaseConfig(): ServerSupabaseConfig {
 
 let cachedSupabaseAdmin: SupabaseClient | null = null;
 let cachedSupabaseAdminSig = '';
+let cachedSupabasePublic: SupabaseClient | null = null;
+let cachedSupabasePublicSig = '';
 
 export function getSupabaseAdmin(): SupabaseClient | null {
   const cfg = getSupabaseConfig();
@@ -360,6 +362,22 @@ export function getSupabaseAdmin(): SupabaseClient | null {
     cachedSupabaseAdminSig = sig;
   }
   return cachedSupabaseAdmin;
+}
+
+export function getSupabasePublicServerClient(): SupabaseClient | null {
+  const cfg = getSupabaseConfig();
+  if (!cfg.clientConfigured) return null;
+  const sig = `${cfg.url}|${cfg.publishableKey}`;
+  if (!cachedSupabasePublic || cachedSupabasePublicSig !== sig) {
+    cachedSupabasePublic = createClient(cfg.url, cfg.publishableKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+      },
+    });
+    cachedSupabasePublicSig = sig;
+  }
+  return cachedSupabasePublic;
 }
 
 export function getBuildMetadata() {

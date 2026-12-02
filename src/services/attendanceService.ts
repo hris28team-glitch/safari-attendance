@@ -530,6 +530,41 @@ export async function fetchServerTime(): Promise<ServerTimeResponse> {
   return parseJsonResponse<ServerTimeResponse>(res, 'تعذر جلب التوقيت الرسمي من الخادم.');
 }
 
+function buildFallbackCairoServerTime(): ServerTimeResponse {
+  const now = new Date();
+  const dateStr = getCairoDateString(now);
+  const timeParts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Cairo',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(now);
+  const hour = Number(timeParts.find((p) => p.type === 'hour')?.value || '0');
+  const minute = Number(timeParts.find((p) => p.type === 'minute')?.value || '0');
+  return {
+    serverIso: now.toISOString(),
+    serverMs: now.getTime(),
+    timezone: 'Africa/Cairo',
+    dateStr,
+    timeStr: `${String(hour === 24 ? 0 : hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
+    minutesSinceMidnight: (hour === 24 ? 0 : hour) * 60 + minute,
+    arabicDate: new Intl.DateTimeFormat('ar-EG', {
+      timeZone: 'Africa/Cairo',
+      weekday: 'long',
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+    }).format(now),
+    arabicTime: new Intl.DateTimeFormat('ar-EG', {
+      timeZone: 'Africa/Cairo',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: true,
+    }).format(now),
+  };
+}
+
 export async function fetchSettings(): Promise<AttendanceSettings> {
   try {
     const res = await fetch('/api/supabase/settings', { cache: 'no-store' });
@@ -544,6 +579,10 @@ export async function fetchSettings(): Promise<AttendanceSettings> {
   try {
     const sb = await getSupabaseBrowserClient();
     if (sb) {
+      const { data: rpcRow } = await sb.rpc('public_get_attendance_settings');
+      if (rpcRow && typeof rpcRow === 'object') {
+        return mapSupabaseSettings(rpcRow as Record<string, unknown>);
+      }
       const { data: sessionData } = await sb.auth.getSession();
       if (sessionData.session) {
         const { data } = await sb
@@ -566,32 +605,84 @@ export async function lookupEmployeeAttendance(email: string): Promise<LookupRes
     throw new Error('يرجى إدخال بريد إلكتروني صحيح.');
   }
 
-  const res = await fetch('/api/supabase/attendance/lookup', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email }),
-  });
+  const normalizedEmail = email.trim().toLowerCase();
+  let serverError: Error | null = null;
 
-  const data = await parseJsonResponse<{
+  try {
+    const res = await fetch('/api/supabase/attendance/lookup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: normalizedEmail }),
+    });
+
+    if (res.status !== 503 && res.status !== 404) {
+      const data = await parseJsonResponse<{
+        found?: boolean;
+        active?: boolean;
+        employeeId?: string;
+        displayName?: string;
+        emailHash?: string;
+        todayRecord?: Record<string, unknown> | null;
+        serverTime?: ServerTimeResponse;
+      }>(res, 'تعذر التحقق من البريد الإلكتروني.');
+
+      return {
+        found: Boolean(data.found),
+        active: Boolean(data.active),
+        employeeId: data.employeeId,
+        displayName: data.displayName,
+        emailHash: data.emailHash,
+        todayRecord: data.todayRecord
+          ? mapSupabaseAttendance(data.todayRecord, data.displayName)
+          : null,
+        serverTime: data.serverTime,
+      };
+    }
+
+    const errJson = (await res.json().catch(() => null)) as { error?: string } | null;
+    serverError = new Error(errJson?.error || 'إعدادات Supabase غير مهيأة على الخادم.');
+  } catch (err) {
+    serverError = err instanceof Error ? err : new Error('تعذر الاتصال بالخادم.');
+  }
+
+  // Fallback to hardened SECURITY DEFINER RPC via browser client if configured (e.g. VITE_* only)
+  const sb = await getSupabaseBrowserClient();
+  if (!sb) {
+    throw serverError || new Error('تعذر التحقق من البريد الإلكتروني.');
+  }
+
+  const [{ data: rpcData, error: rpcErr }, serverTime] = await Promise.all([
+    sb.rpc('public_lookup_employee_attendance', { p_email: normalizedEmail }),
+    fetchServerTime().catch(() => buildFallbackCairoServerTime()),
+  ]);
+
+  if (rpcErr || !rpcData) {
+    throw serverError || mapSupabaseDbError(rpcErr, 'تعذر التحقق من البريد الإلكتروني.');
+  }
+
+  const payload = rpcData as {
+    ok?: boolean;
+    error?: string;
     found?: boolean;
     active?: boolean;
-    employeeId?: string;
-    displayName?: string;
-    emailHash?: string;
-    todayRecord?: Record<string, unknown> | null;
-    serverTime?: ServerTimeResponse;
-  }>(res, 'تعذر التحقق من البريد الإلكتروني.');
+    employee_id?: string;
+    display_name?: string;
+    today_record?: Record<string, unknown> | null;
+  };
+
+  if (payload.ok === false) {
+    throw new Error(payload.error || 'تعذر التحقق من البريد الإلكتروني.');
+  }
 
   return {
-    found: Boolean(data.found),
-    active: Boolean(data.active),
-    employeeId: data.employeeId,
-    displayName: data.displayName,
-    emailHash: data.emailHash,
-    todayRecord: data.todayRecord
-      ? mapSupabaseAttendance(data.todayRecord, data.displayName)
+    found: Boolean(payload.found),
+    active: Boolean(payload.active),
+    employeeId: payload.employee_id,
+    displayName: payload.display_name,
+    todayRecord: payload.today_record
+      ? mapSupabaseAttendance(payload.today_record, payload.display_name)
       : null,
-    serverTime: data.serverTime,
+    serverTime,
   };
 }
 
@@ -601,28 +692,76 @@ export async function submitEmployeeAttendance(params: {
   coords: CoordinatesPayload | null;
 }): Promise<{ record: AttendanceRecord; serverTime: ServerTimeResponse }> {
   const { email, action, coords } = params;
+  const normalizedEmail = email.trim().toLowerCase();
+  let serverError: Error | null = null;
 
-  const res = await fetch('/api/supabase/attendance/submit', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      email,
-      action,
-      latitude: coords?.latitude ?? null,
-      longitude: coords?.longitude ?? null,
-      accuracy: coords?.accuracy ?? null,
+  try {
+    const res = await fetch('/api/supabase/attendance/submit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: normalizedEmail,
+        action,
+        latitude: coords?.latitude ?? null,
+        longitude: coords?.longitude ?? null,
+        accuracy: coords?.accuracy ?? null,
+      }),
+    });
+
+    if (res.status !== 503 && res.status !== 404) {
+      const data = await parseJsonResponse<{
+        record: Record<string, unknown>;
+        employeeName?: string;
+        serverTime: ServerTimeResponse;
+      }>(res, 'تعذر إتمام التسجيل.');
+
+      return {
+        record: mapSupabaseAttendance(data.record, data.employeeName),
+        serverTime: data.serverTime,
+      };
+    }
+
+    const errJson = (await res.json().catch(() => null)) as { error?: string } | null;
+    serverError = new Error(errJson?.error || 'إعدادات Supabase غير مهيأة على الخادم.');
+  } catch (err) {
+    serverError = err instanceof Error ? err : new Error('تعذر الاتصال بالخادم.');
+  }
+
+  // Fallback to hardened SECURITY DEFINER RPC via browser client (server DB clock Africa/Cairo)
+  const sb = await getSupabaseBrowserClient();
+  if (!sb) {
+    throw serverError || new Error('تعذر إتمام التسجيل.');
+  }
+
+  const [{ data: rpcData, error: rpcErr }, serverTime] = await Promise.all([
+    sb.rpc('public_submit_employee_attendance', {
+      p_email: normalizedEmail,
+      p_action: action,
+      p_latitude: coords?.latitude ?? null,
+      p_longitude: coords?.longitude ?? null,
+      p_accuracy: coords?.accuracy ?? null,
     }),
-  });
+    fetchServerTime().catch(() => buildFallbackCairoServerTime()),
+  ]);
 
-  const data = await parseJsonResponse<{
-    record: Record<string, unknown>;
-    employeeName?: string;
-    serverTime: ServerTimeResponse;
-  }>(res, 'تعذر إتمام التسجيل.');
+  if (rpcErr || !rpcData) {
+    throw serverError || mapSupabaseDbError(rpcErr, 'تعذر إتمام التسجيل.');
+  }
+
+  const payload = rpcData as {
+    ok?: boolean;
+    error?: string;
+    employee_name?: string;
+    record?: Record<string, unknown>;
+  };
+
+  if (!payload.ok || !payload.record) {
+    throw new Error(payload.error || 'تعذر إتمام التسجيل.');
+  }
 
   return {
-    record: mapSupabaseAttendance(data.record, data.employeeName),
-    serverTime: data.serverTime,
+    record: mapSupabaseAttendance(payload.record, payload.employee_name),
+    serverTime,
   };
 }
 

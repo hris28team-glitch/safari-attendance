@@ -23,7 +23,8 @@
 ## إعداد قاعدة البيانات (Supabase Migrations)
 1. نفّذ ملف `supabase/migrations/001_initial_schema.sql` في **SQL Editor** داخل مشروع Supabase.
 2. نفّذ ملف `supabase/migrations/002_auth_profiles_and_rls.sql` لإنشاء جدول `user_profiles` ومشغّلات ربط الحسابات وسياسات **Row Level Security (RLS)** المحدّثة.
-3. تأكد أن حساب المسؤول الأساسي (`hr.kmlco@gmail.com`) مؤكد البريد الإلكتروني في **Authentication -> Users**.
+3. نفّذ ملف `supabase/migrations/003_public_attendance_rpc.sql` لتفعيل دوال تسجيل الحضور العامة الآمنة (`SECURITY DEFINER` RPCs) دون اشتراط وجود `SUPABASE_SECRET_KEY`.
+4. تأكد أن حساب المسؤول الأساسي (`hr.kmlco@gmail.com`) مؤكد البريد الإلكتروني في **Authentication -> Users**.
 
 ## النشر على Vercel
 1. تأكد أن **Framework Preset** هو `Vite`، و**Build Command** هو `npm run build`، و**Output Directory** هو `dist`.

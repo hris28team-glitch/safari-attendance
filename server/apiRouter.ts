@@ -7,9 +7,10 @@ import {
   getBuildMetadata,
   getSupabaseAdmin,
   getSupabaseConfig,
+  getSupabasePublicServerClient,
 } from './supabaseConfig.ts';
 
-export { getSupabaseAdmin, getSupabaseConfig };
+export { getSupabaseAdmin, getSupabaseConfig, getSupabasePublicServerClient };
 
 export const TIMEZONE = 'Africa/Cairo';
 export const BOOTSTRAPPED_ADMIN_EMAIL = 'hr.kmlco@gmail.com';
@@ -475,35 +476,50 @@ export function createApiApp(options?: HealthDiagnosticsProvider): Express {
   // --------------------------------------------------------------------------
 
   app.get('/api/supabase/settings', async (_req: Request, res: Response) => {
-    const sb = getSupabaseAdmin();
-    if (!sb) return res.status(503).json({ error: 'إعدادات Supabase غير مهيأة على الخادم.' });
+    const cfg = getSupabaseConfig();
+    const adminSb = getSupabaseAdmin();
 
-    const { data, error } = await sb
-      .from('attendance_settings')
-      .select('*')
-      .eq('id', 'default')
-      .maybeSingle();
+    if (adminSb) {
+      const { data, error } = await adminSb
+        .from('attendance_settings')
+        .select('*')
+        .eq('id', 'default')
+        .maybeSingle();
 
-    if (error) {
-      return res.status(500).json({ error: 'تعذر قراءة إعدادات الحضور.' });
+      if (!error) {
+        return res.json(
+          data || {
+            company_name: 'شركة سفاري لحلول الاعمال',
+            work_start_time: '09:00',
+            work_end_time: '17:00',
+            grace_period_minutes: 15,
+            timezone: TIMEZONE,
+            require_location: true,
+            max_accuracy_meters: 500,
+          }
+        );
+      }
     }
 
-    return res.json(
-      data || {
-        company_name: 'شركة سفاري لحلول الاعمال',
-        work_start_time: '09:00',
-        work_end_time: '17:00',
-        grace_period_minutes: 15,
-        timezone: TIMEZONE,
-        require_location: true,
-        max_accuracy_meters: 500,
-      }
-    );
+    const publicSb = getSupabasePublicServerClient();
+    if (!publicSb) {
+      return res.status(503).json({ error: cfg.diagnosticMessage });
+    }
+
+    const { data: rpcSettings, error: rpcErr } = await publicSb.rpc('public_get_attendance_settings');
+    if (rpcErr || !rpcSettings) {
+      return res.status(500).json({ error: 'تعذر قراءة إعدادات الحضور.' });
+    }
+    return res.json(rpcSettings);
   });
 
   app.post('/api/supabase/attendance/lookup', async (req: Request, res: Response) => {
-    const sb = getSupabaseAdmin();
-    if (!sb) return res.status(503).json({ error: 'إعدادات Supabase غير مهيأة على الخادم.' });
+    const cfg = getSupabaseConfig();
+    const adminSb = getSupabaseAdmin();
+    const publicSb = getSupabasePublicServerClient();
+    if (!adminSb && !publicSb) {
+      return res.status(503).json({ error: cfg.diagnosticMessage });
+    }
 
     const { email } = req.body ?? {};
     if (!isValidEmail(email)) {
@@ -519,72 +535,116 @@ export function createApiApp(options?: HealthDiagnosticsProvider): Express {
 
     const now = new Date();
     const cairo = getCairoDateParts(now);
+    const serverTimePayload = {
+      serverIso: now.toISOString(),
+      serverMs: now.getTime(),
+      timezone: TIMEZONE,
+      ...cairo,
+    };
 
-    const { data: emp, error: empErr } = await sb
-      .from('employees')
-      .select('id, full_name, is_active')
-      .ilike('email', escapeIlikeExact(normalizedEmail))
-      .maybeSingle();
+    if (adminSb) {
+      const { data: emp, error: empErr } = await adminSb
+        .from('employees')
+        .select('id, full_name, is_active')
+        .ilike('email', escapeIlikeExact(normalizedEmail))
+        .maybeSingle();
 
-    if (empErr) {
+      if (!empErr) {
+        if (!emp) {
+          return res.json({
+            found: false,
+            active: false,
+            serverTime: serverTimePayload,
+          });
+        }
+        if (!emp.is_active) {
+          return res.json({
+            found: true,
+            active: false,
+            displayName: emp.full_name,
+            serverTime: serverTimePayload,
+          });
+        }
+
+        const { data: att, error: attErr } = await adminSb
+          .from('attendance')
+          .select('*')
+          .eq('employee_id', emp.id)
+          .eq('attendance_date', cairo.dateStr)
+          .maybeSingle();
+
+        if (attErr) {
+          return res.status(500).json({ error: 'تعذر قراءة سجل حضور اليوم.' });
+        }
+
+        return res.json({
+          found: true,
+          active: true,
+          employeeId: emp.id,
+          displayName: emp.full_name,
+          emailHash,
+          todayRecord: att || null,
+          serverTime: serverTimePayload,
+        });
+      }
+
+      if (!publicSb) {
+        return res.status(500).json({ error: 'تعذر التحقق من قاعدة البيانات.' });
+      }
+    }
+
+    // Public-key RPC path (does not require SUPABASE_SECRET_KEY)
+    const { data: rpcData, error: rpcErr } = await publicSb!.rpc(
+      'public_lookup_employee_attendance',
+      { p_email: normalizedEmail }
+    );
+
+    if (rpcErr || !rpcData) {
+      const errMsg = (rpcErr?.message || '').toLowerCase();
+      if (errMsg.includes('does not exist') || errMsg.includes('could not find the function')) {
+        return res.status(503).json({
+          error:
+            'يرجى تنفيذ ملف supabase/migrations/003_public_attendance_rpc.sql في Supabase أو إضافة SUPABASE_SECRET_KEY على الخادم.',
+        });
+      }
       return res.status(500).json({ error: 'تعذر التحقق من قاعدة البيانات.' });
     }
-    if (!emp) {
-      return res.json({
-        found: false,
-        active: false,
-        serverTime: {
-          serverIso: now.toISOString(),
-          serverMs: now.getTime(),
-          timezone: TIMEZONE,
-          ...cairo,
-        },
-      });
-    }
-    if (!emp.is_active) {
-      return res.json({
-        found: true,
-        active: false,
-        displayName: emp.full_name,
-        serverTime: {
-          serverIso: now.toISOString(),
-          serverMs: now.getTime(),
-          timezone: TIMEZONE,
-          ...cairo,
-        },
-      });
-    }
 
-    const { data: att, error: attErr } = await sb
-      .from('attendance')
-      .select('*')
-      .eq('employee_id', emp.id)
-      .eq('attendance_date', cairo.dateStr)
-      .maybeSingle();
+    const payload = rpcData as {
+      ok?: boolean;
+      status_code?: number;
+      error?: string;
+      found?: boolean;
+      active?: boolean;
+      employee_id?: string;
+      display_name?: string;
+      today_record?: Record<string, unknown> | null;
+    };
 
-    if (attErr) {
-      return res.status(500).json({ error: 'تعذر قراءة سجل حضور اليوم.' });
+    if (payload.ok === false) {
+      return res
+        .status(payload.status_code || 400)
+        .json({ error: payload.error || 'تعذر التحقق من البريد الإلكتروني.' });
     }
 
     return res.json({
-      found: true,
-      active: true,
-      employeeId: emp.id,
-      displayName: emp.full_name,
-      emailHash,
-      todayRecord: att || null,
-      serverTime: {
-        serverIso: now.toISOString(),
-        serverMs: now.getTime(),
-        timezone: TIMEZONE,
-        ...cairo,
-      },
+      found: Boolean(payload.found),
+      active: Boolean(payload.active),
+      employeeId: payload.employee_id,
+      displayName: payload.display_name,
+      emailHash: payload.active ? emailHash : undefined,
+      todayRecord: payload.today_record || null,
+      serverTime: serverTimePayload,
     });
   });
 
   app.post('/api/supabase/attendance/submit', async (req: Request, res: Response) => {
-    const sb = getSupabaseAdmin();
-    if (!sb) return res.status(503).json({ error: 'إعدادات Supabase غير مهيأة على الخادم.' });
+    const cfg = getSupabaseConfig();
+    const adminSb = getSupabaseAdmin();
+    const publicSb = getSupabasePublicServerClient();
+    if (!adminSb && !publicSb) {
+      return res.status(503).json({ error: cfg.diagnosticMessage });
+    }
 
     const { email, action, latitude, longitude, accuracy } = req.body ?? {};
     if (!isValidEmail(email)) {
@@ -606,141 +666,190 @@ export function createApiApp(options?: HealthDiagnosticsProvider): Express {
       return res.status(400).json({ error: coordCheck.reason });
     }
 
-    const { data: settingsData } = await sb
-      .from('attendance_settings')
-      .select('*')
-      .eq('id', 'default')
-      .maybeSingle();
+    const now = new Date();
+    const cairo = getCairoDateParts(now);
+    const serverTimePayload = {
+      serverIso: now.toISOString(),
+      serverMs: now.getTime(),
+      timezone: TIMEZONE,
+      ...cairo,
+    };
 
-    const requireLocation = settingsData?.require_location ?? true;
-    const maxAccuracy = settingsData?.max_accuracy_meters ?? 500;
-    const workStartTime = settingsData?.work_start_time ?? '09:00';
-    const graceMinutes = settingsData?.grace_period_minutes ?? 15;
+    if (adminSb) {
+      const { data: settingsData, error: settingsErr } = await adminSb
+        .from('attendance_settings')
+        .select('*')
+        .eq('id', 'default')
+        .maybeSingle();
 
-    if (requireLocation && (latitude === null || latitude === undefined)) {
-      return res.status(400).json({
-        error: 'يجب السماح بالوصول إلى الموقع الجغرافي (GPS) لتسجيل الحضور والانصراف.',
-      });
+      if (!settingsErr) {
+        const requireLocation = settingsData?.require_location ?? true;
+        const maxAccuracy = settingsData?.max_accuracy_meters ?? 500;
+        const workStartTime = settingsData?.work_start_time ?? '09:00';
+        const graceMinutes = settingsData?.grace_period_minutes ?? 15;
+
+        if (requireLocation && (latitude === null || latitude === undefined)) {
+          return res.status(400).json({
+            error: 'يجب السماح بالوصول إلى الموقع الجغرافي (GPS) لتسجيل الحضور والانصراف.',
+          });
+        }
+        if (requireLocation && typeof accuracy === 'number' && accuracy > maxAccuracy) {
+          return res.status(400).json({
+            error: `دقة تحديد الموقع الحالية (${Math.round(accuracy)} متر) أقل من الحد المطلوب (${maxAccuracy} متر).`,
+          });
+        }
+
+        markSubmissionAttempt(emailHash);
+
+        const { data: emp, error: empErr } = await adminSb
+          .from('employees')
+          .select('id, full_name, is_active')
+          .ilike('email', escapeIlikeExact(normalizedEmail))
+          .maybeSingle();
+
+        if (empErr) {
+          return res.status(500).json({ error: 'تعذر التحقق من بيانات الموظف.' });
+        }
+        if (!emp) {
+          return res.status(404).json({ error: 'البريد الإلكتروني غير مسجل في قاعدة بيانات الموظفين.' });
+        }
+        if (!emp.is_active) {
+          return res.status(403).json({ error: 'حساب هذا الموظف غير نشط حالياً.' });
+        }
+
+        const { data: existing, error: existingErr } = await adminSb
+          .from('attendance')
+          .select('*')
+          .eq('employee_id', emp.id)
+          .eq('attendance_date', cairo.dateStr)
+          .maybeSingle();
+
+        if (existingErr) {
+          return res.status(500).json({ error: 'تعذر التحقق من سجل اليوم.' });
+        }
+
+        if (action === 'checkin') {
+          if (existing) {
+            return res.status(409).json({ error: 'تم تسجيل حضورك مسبقاً لهذا اليوم.' });
+          }
+          const lateThreshold = parseTimeToMinutes(workStartTime) + Number(graceMinutes || 0);
+          const status = cairo.minutesSinceMidnight > lateThreshold ? 'late' : 'present';
+
+          const { data: created, error: insertErr } = await adminSb
+            .from('attendance')
+            .insert({
+              employee_id: emp.id,
+              attendance_date: cairo.dateStr,
+              check_in: now.toISOString(),
+              check_in_latitude: latitude ?? null,
+              check_in_longitude: longitude ?? null,
+              check_in_accuracy: accuracy ?? null,
+              status,
+            })
+            .select('*')
+            .single();
+
+          if (insertErr) {
+            if (insertErr.code === '23505') {
+              return res.status(409).json({ error: 'تم تسجيل حضورك مسبقاً لهذا اليوم.' });
+            }
+            return res.status(500).json({ error: 'تعذر حفظ سجل الحضور.' });
+          }
+
+          return res.json({
+            record: created,
+            employeeName: emp.full_name,
+            serverTime: serverTimePayload,
+          });
+        } else {
+          if (!existing) {
+            return res.status(400).json({ error: 'لم يتم تسجيل الحضور اليوم بعد.' });
+          }
+          if (existing.check_out) {
+            return res.status(409).json({ error: 'تم تسجيل الانصراف مسبقاً لهذا اليوم.' });
+          }
+
+          const checkInMs = new Date(existing.check_in).getTime();
+          const workingMinutes = Math.max(
+            0,
+            Math.min(1440, Math.round((now.getTime() - checkInMs) / 60000))
+          );
+
+          const { data: updated, error: updateErr } = await adminSb
+            .from('attendance')
+            .update({
+              check_out: now.toISOString(),
+              check_out_latitude: latitude ?? null,
+              check_out_longitude: longitude ?? null,
+              check_out_accuracy: accuracy ?? null,
+              working_minutes: workingMinutes,
+              status: 'completed',
+            })
+            .eq('id', existing.id)
+            .select('*')
+            .single();
+
+          if (updateErr) {
+            return res.status(500).json({ error: 'تعذر حفظ سجل الانصراف.' });
+          }
+
+          return res.json({
+            record: updated,
+            employeeName: emp.full_name,
+            serverTime: serverTimePayload,
+          });
+        }
+      }
+
+      if (!publicSb) {
+        return res.status(500).json({ error: 'تعذر قراءة إعدادات الحضور من الخادم.' });
+      }
     }
-    if (requireLocation && typeof accuracy === 'number' && accuracy > maxAccuracy) {
-      return res.status(400).json({
-        error: `دقة تحديد الموقع الحالية (${Math.round(accuracy)} متر) أقل من الحد المطلوب (${maxAccuracy} متر).`,
-      });
+
+    // Public-key RPC path (works seamlessly without SUPABASE_SECRET_KEY)
+    const { data: rpcRes, error: rpcErr } = await publicSb!.rpc(
+      'public_submit_employee_attendance',
+      {
+        p_email: normalizedEmail,
+        p_action: action,
+        p_latitude: latitude ?? null,
+        p_longitude: longitude ?? null,
+        p_accuracy: accuracy ?? null,
+      }
+    );
+
+    if (rpcErr || !rpcRes) {
+      const errMsg = (rpcErr?.message || '').toLowerCase();
+      if (errMsg.includes('does not exist') || errMsg.includes('could not find the function')) {
+        return res.status(503).json({
+          error:
+            'يرجى تنفيذ ملف supabase/migrations/003_public_attendance_rpc.sql في Supabase أو إضافة SUPABASE_SECRET_KEY على الخادم.',
+        });
+      }
+      return res.status(500).json({ error: 'تعذر إتمام تسجيل الحضور.' });
+    }
+
+    const payload = rpcRes as {
+      ok?: boolean;
+      status_code?: number;
+      error?: string;
+      employee_name?: string;
+      record?: Record<string, unknown>;
+    };
+
+    if (!payload.ok || !payload.record) {
+      return res
+        .status(payload.status_code || 400)
+        .json({ error: payload.error || 'تعذر إتمام التسجيل.' });
     }
 
     markSubmissionAttempt(emailHash);
 
-    const { data: emp, error: empErr } = await sb
-      .from('employees')
-      .select('id, full_name, is_active')
-      .ilike('email', escapeIlikeExact(normalizedEmail))
-      .maybeSingle();
-
-    if (empErr) {
-      return res.status(500).json({ error: 'تعذر التحقق من بيانات الموظف.' });
-    }
-    if (!emp) {
-      return res.status(404).json({ error: 'البريد الإلكتروني غير مسجل في قاعدة بيانات الموظفين.' });
-    }
-    if (!emp.is_active) {
-      return res.status(403).json({ error: 'حساب هذا الموظف غير نشط حالياً.' });
-    }
-
-    const now = new Date();
-    const cairo = getCairoDateParts(now);
-
-    const { data: existing, error: existingErr } = await sb
-      .from('attendance')
-      .select('*')
-      .eq('employee_id', emp.id)
-      .eq('attendance_date', cairo.dateStr)
-      .maybeSingle();
-
-    if (existingErr) {
-      return res.status(500).json({ error: 'تعذر التحقق من سجل اليوم.' });
-    }
-
-    if (action === 'checkin') {
-      if (existing) {
-        return res.status(409).json({ error: 'تم تسجيل حضورك مسبقاً لهذا اليوم.' });
-      }
-      const lateThreshold = parseTimeToMinutes(workStartTime) + Number(graceMinutes || 0);
-      const status = cairo.minutesSinceMidnight > lateThreshold ? 'late' : 'present';
-
-      const { data: created, error: insertErr } = await sb
-        .from('attendance')
-        .insert({
-          employee_id: emp.id,
-          attendance_date: cairo.dateStr,
-          check_in: now.toISOString(),
-          check_in_latitude: latitude ?? null,
-          check_in_longitude: longitude ?? null,
-          check_in_accuracy: accuracy ?? null,
-          status,
-        })
-        .select('*')
-        .single();
-
-      if (insertErr) {
-        if (insertErr.code === '23505') {
-          return res.status(409).json({ error: 'تم تسجيل حضورك مسبقاً لهذا اليوم.' });
-        }
-        return res.status(500).json({ error: 'تعذر حفظ سجل الحضور.' });
-      }
-
-      return res.json({
-        record: created,
-        employeeName: emp.full_name,
-        serverTime: {
-          serverIso: now.toISOString(),
-          serverMs: now.getTime(),
-          timezone: TIMEZONE,
-          ...cairo,
-        },
-      });
-    } else {
-      if (!existing) {
-        return res.status(400).json({ error: 'لم يتم تسجيل الحضور اليوم بعد.' });
-      }
-      if (existing.check_out) {
-        return res.status(409).json({ error: 'تم تسجيل الانصراف مسبقاً لهذا اليوم.' });
-      }
-
-      const checkInMs = new Date(existing.check_in).getTime();
-      const workingMinutes = Math.max(
-        0,
-        Math.min(1440, Math.round((now.getTime() - checkInMs) / 60000))
-      );
-
-      const { data: updated, error: updateErr } = await sb
-        .from('attendance')
-        .update({
-          check_out: now.toISOString(),
-          check_out_latitude: latitude ?? null,
-          check_out_longitude: longitude ?? null,
-          check_out_accuracy: accuracy ?? null,
-          working_minutes: workingMinutes,
-          status: 'completed',
-        })
-        .eq('id', existing.id)
-        .select('*')
-        .single();
-
-      if (updateErr) {
-        return res.status(500).json({ error: 'تعذر حفظ سجل الانصراف.' });
-      }
-
-      return res.json({
-        record: updated,
-        employeeName: emp.full_name,
-        serverTime: {
-          serverIso: now.toISOString(),
-          serverMs: now.getTime(),
-          timezone: TIMEZONE,
-          ...cairo,
-        },
-      });
-    }
+    return res.json({
+      record: payload.record,
+      employeeName: payload.employee_name,
+      serverTime: serverTimePayload,
+    });
   });
 
   app.get(

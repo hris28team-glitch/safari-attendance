@@ -215,6 +215,24 @@ async function ensureSupabaseSchema(): Promise<{
     }
   }
 
+  // Ensure migration 003 (public attendance SECURITY DEFINER RPCs) is applied
+  const { error: rpcErr } = await sb.rpc('public_get_attendance_settings');
+  if (rpcErr) {
+    const mig3Path = path.resolve(__dirname, 'supabase', 'migrations', '003_public_attendance_rpc.sql');
+    if (fs.existsSync(mig3Path)) {
+      const sql3 = fs.readFileSync(mig3Path, 'utf8');
+      const res3 = await runSqlOnSupabase(sql3, cfg.url);
+      if (!res3.ok) {
+        return {
+          tablesReady: true,
+          migrated: false,
+          migrationError: res3.errors.length > 0 ? res3.errors.join(' | ') : undefined,
+        };
+      }
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  }
+
   const readyFinal = await checkSupabaseTablesReady(sb);
   return { tablesReady: readyFinal.ready, migrated: !alreadyReady.ready, migrationError: readyFinal.error };
 }
