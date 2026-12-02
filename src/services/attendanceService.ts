@@ -1,5 +1,5 @@
-import { getSupabaseBrowserClient } from '@/src/lib/supabase';
-import { isValidEmailFormat, toValidDate } from '@/src/lib/utils';
+import { getRuntimeConfig, getSupabaseBrowserClient } from '@/src/lib/supabase';
+import { getCairoDateString, isValidEmailFormat, toValidDate } from '@/src/lib/utils';
 import {
   DEFAULT_SETTINGS,
   type AttendanceRecord,
@@ -8,6 +8,8 @@ import {
   type AuditLog,
   type Employee,
   type ServerTimeResponse,
+  type UserProfile,
+  type UserRole,
 } from '@/src/types/attendance';
 
 export const BOOTSTRAPPED_ADMIN_EMAIL = 'hr.kmlco@gmail.com';
@@ -26,6 +28,27 @@ export interface LookupResult {
   emailHash?: string;
   todayRecord?: AttendanceRecord | null;
   serverTime?: ServerTimeResponse;
+}
+
+export interface AuthAccessState {
+  authenticated: boolean;
+  sessionExpired?: boolean;
+  user?: {
+    id: string;
+    email: string;
+    emailConfirmed: boolean;
+  };
+  profile?: UserProfile;
+}
+
+export class AuthActionError extends Error {
+  needsEmailConfirmation?: boolean;
+
+  constructor(message: string, options?: { needsEmailConfirmation?: boolean }) {
+    super(message);
+    this.name = 'AuthActionError';
+    this.needsEmailConfirmation = options?.needsEmailConfirmation;
+  }
 }
 
 async function parseJsonResponse<T>(res: Response, fallbackError: string): Promise<T> {
@@ -113,14 +136,374 @@ function mapSupabaseSettings(row: Record<string, unknown>): AttendanceSettings {
   };
 }
 
-async function getSupabaseAuthHeader(): Promise<Record<string, string>> {
-  const sb = await getSupabaseBrowserClient();
-  if (!sb) throw new Error('تعذر الاتصال بخدمة Supabase.');
-  const { data } = await sb.auth.getSession();
-  const token = data.session?.access_token;
-  if (!token) throw new Error('انتهت جلسة المسؤول، يرجى تسجيل الدخول مجدداً.');
-  return { Authorization: `Bearer ${token}` };
+function mapUserProfile(row: Record<string, unknown>): UserProfile {
+  const rawRole = String(row.role || 'employee');
+  const role: UserRole =
+    rawRole === 'super_admin' || rawRole === 'admin' ? rawRole : 'employee';
+  return {
+    id: String(row.id),
+    email: String(row.email || ''),
+    fullName: String(row.full_name || ''),
+    role,
+    createdAt: toValidDate(row.created_at as string | null),
+    updatedAt: toValidDate(row.updated_at as string | null),
+  };
 }
+
+function mapSupabaseAuthError(err: { message?: string; code?: string } | null | undefined): AuthActionError {
+  const msg = (err?.message || '').toLowerCase();
+  if (msg.includes('email not confirmed') || msg.includes('not confirmed')) {
+    return new AuthActionError(
+      'البريد الإلكتروني غير مؤكد بعد. يرجى فتح رابط التفعيل المرسل إلى بريدك الإلكتروني أو إعادة إرسال رابط جديد.',
+      { needsEmailConfirmation: true }
+    );
+  }
+  if (msg.includes('already registered') || msg.includes('already exists') || msg.includes('user_already_exists')) {
+    return new AuthActionError('هذا البريد الإلكتروني مسجل بالفعل. يرجى تسجيل الدخول أو استعادة كلمة المرور.');
+  }
+  if (msg.includes('invalid login credentials') || msg.includes('invalid credentials')) {
+    return new AuthActionError('البريد الإلكتروني أو كلمة المرور غير صحيحة.');
+  }
+  if (msg.includes('password') && (msg.includes('at least') || msg.includes('weak') || msg.includes('characters'))) {
+    return new AuthActionError('كلمة المرور ضعيفة جداً؛ يجب أن تتكون من 6 أحرف على الأقل.');
+  }
+  if (msg.includes('rate limit') || msg.includes('too many requests') || msg.includes('security purposes')) {
+    return new AuthActionError('تم إرسال محاولات كثيرة متتالية. يرجى الانتظار قليلاً ثم المحاولة مرة أخرى.');
+  }
+  if (msg.includes('invalid email') || msg.includes('unable to validate email')) {
+    return new AuthActionError('صيغة البريد الإلكتروني غير صالحة.');
+  }
+  if (msg.includes('signup') && msg.includes('disabled')) {
+    return new AuthActionError('تم تعطيل التسجيل الذاتي حالياً في إعدادات Supabase Auth.');
+  }
+  return new AuthActionError(err?.message || 'حدث خطأ أثناء تنفيذ عملية المصادقة.');
+}
+
+function mapSupabaseDbError(
+  err: { message?: string; code?: string } | null | undefined,
+  fallback: string
+): Error {
+  if (!err) return new Error(fallback);
+  if (err.code === '23505') {
+    return new Error('يوجد سجل مطابق مسجل بنفس القيمة مسبقاً.');
+  }
+  if (err.code === '42501' || (err.message || '').toLowerCase().includes('row-level security')) {
+    return new Error('ليس لديك الصلاحية اللازمة لتنفيذ هذا الإجراء (RLS).');
+  }
+  if ((err.message || '').toLowerCase().includes('jwt')) {
+    return new Error('انتهت صلاحية جلسة الدخول. يرجى تسجيل الدخول مجدداً.');
+  }
+  return new Error(err.message || fallback);
+}
+
+async function requireAuthenticatedClient() {
+  const cfg = await getRuntimeConfig();
+  if (!cfg.configured) {
+    throw new Error(cfg.error || 'متغيرات اتصال Supabase غير مكتملة.');
+  }
+  const sb = await getSupabaseBrowserClient();
+  if (!sb) {
+    throw new Error('تعذر تهيئة عميل Supabase.');
+  }
+  const { data: sessionData, error: sessionErr } = await sb.auth.getSession();
+  if (sessionErr || !sessionData.session?.user) {
+    throw new Error('انتهت جلسة الدخول، يرجى تسجيل الدخول مجدداً.');
+  }
+  return { sb, user: sessionData.session.user };
+}
+
+// ============================================================================
+// Authentication Operations (Client Publishable Key + Supabase Auth)
+// ============================================================================
+
+export async function registerUserAccount(params: {
+  fullName: string;
+  email: string;
+  password: string;
+}): Promise<{
+  userId: string;
+  email: string;
+  requiresEmailConfirmation: boolean;
+}> {
+  const trimmedName = params.fullName.trim();
+  const normalizedEmail = params.email.trim().toLowerCase();
+
+  if (trimmedName.length < 2) {
+    throw new AuthActionError('يرجى إدخال الاسم الكامل (حرفين على الأقل).');
+  }
+  if (!isValidEmailFormat(normalizedEmail)) {
+    throw new AuthActionError('يرجى إدخال بريد إلكتروني صحيح.');
+  }
+  if (params.password.length < 6) {
+    throw new AuthActionError('يجب أن تتكون كلمة المرور من 6 أحرف على الأقل.');
+  }
+
+  const cfg = await getRuntimeConfig();
+  if (!cfg.configured) {
+    throw new AuthActionError(cfg.error || 'متغيرات اتصال Supabase غير مكتملة.');
+  }
+  const sb = await getSupabaseBrowserClient();
+  if (!sb) {
+    throw new AuthActionError('تعذر تهيئة اتصال Supabase.');
+  }
+
+  const { data, error } = await sb.auth.signUp({
+    email: normalizedEmail,
+    password: params.password,
+    options: {
+      data: { full_name: trimmedName },
+      emailRedirectTo: `${window.location.origin}/admin`,
+    },
+  });
+
+  if (error) {
+    throw mapSupabaseAuthError(error);
+  }
+
+  // Supabase GoTrue returns user with empty identities array when email already exists (enumeration protection)
+  if (!data.user || (Array.isArray(data.user.identities) && data.user.identities.length === 0)) {
+    throw new AuthActionError(
+      'هذا البريد الإلكتروني مسجل بالفعل. يرجى تسجيل الدخول أو استعادة كلمة المرور.'
+    );
+  }
+
+  return {
+    userId: data.user.id,
+    email: data.user.email || normalizedEmail,
+    requiresEmailConfirmation: !data.session,
+  };
+}
+
+export async function loginUserAccount(params: {
+  email: string;
+  password: string;
+}): Promise<{
+  userId: string;
+  email: string;
+}> {
+  const normalizedEmail = params.email.trim().toLowerCase();
+  if (!isValidEmailFormat(normalizedEmail)) {
+    throw new AuthActionError('يرجى إدخال بريد إلكتروني صحيح.');
+  }
+  if (params.password.length < 6) {
+    throw new AuthActionError('يجب أن تتكون كلمة المرور من 6 أحرف على الأقل.');
+  }
+
+  const cfg = await getRuntimeConfig();
+  if (!cfg.configured) {
+    throw new AuthActionError(cfg.error || 'متغيرات اتصال Supabase غير مكتملة.');
+  }
+  const sb = await getSupabaseBrowserClient();
+  if (!sb) {
+    throw new AuthActionError('تعذر تهيئة اتصال Supabase.');
+  }
+
+  const { data, error } = await sb.auth.signInWithPassword({
+    email: normalizedEmail,
+    password: params.password,
+  });
+
+  if (error || !data.user) {
+    throw mapSupabaseAuthError(error);
+  }
+
+  return {
+    userId: data.user.id,
+    email: data.user.email || normalizedEmail,
+  };
+}
+
+export async function resendConfirmationEmail(email: string): Promise<void> {
+  const normalizedEmail = email.trim().toLowerCase();
+  if (!isValidEmailFormat(normalizedEmail)) {
+    throw new AuthActionError('يرجى إدخال بريد إلكتروني صحيح أولاً.');
+  }
+
+  const sb = await getSupabaseBrowserClient();
+  if (!sb) {
+    throw new AuthActionError('تعذر الاتصال بخدمة Supabase.');
+  }
+
+  const { error } = await sb.auth.resend({
+    type: 'signup',
+    email: normalizedEmail,
+    options: {
+      emailRedirectTo: `${window.location.origin}/admin`,
+    },
+  });
+
+  if (error) {
+    throw mapSupabaseAuthError(error);
+  }
+}
+
+export async function sendPasswordReset(email: string): Promise<void> {
+  const normalizedEmail = email.trim().toLowerCase();
+  if (!isValidEmailFormat(normalizedEmail)) {
+    throw new AuthActionError('أدخل البريد الإلكتروني أولاً لإرسال رابط إعادة تعيين كلمة المرور.');
+  }
+
+  const sb = await getSupabaseBrowserClient();
+  if (!sb) {
+    throw new AuthActionError('تعذر الاتصال بخدمة Supabase حالياً.');
+  }
+
+  const { error } = await sb.auth.resetPasswordForEmail(normalizedEmail, {
+    redirectTo: `${window.location.origin}/admin`,
+  });
+
+  if (error) {
+    throw mapSupabaseAuthError(error);
+  }
+}
+
+export async function logoutUserAccount(): Promise<void> {
+  const sb = await getSupabaseBrowserClient();
+  if (sb) {
+    await sb.auth.signOut();
+  }
+}
+
+export async function fetchCurrentUserAccess(): Promise<AuthAccessState> {
+  const sb = await getSupabaseBrowserClient();
+  if (!sb) {
+    return { authenticated: false };
+  }
+
+  const { data: sessionData } = await sb.auth.getSession();
+  if (!sessionData.session) {
+    return { authenticated: false };
+  }
+
+  const { data: userData, error: userErr } = await sb.auth.getUser();
+  if (userErr || !userData.user) {
+    await sb.auth.signOut();
+    return { authenticated: false, sessionExpired: true };
+  }
+
+  const sbUser = userData.user;
+  const email = (sbUser.email || '').trim().toLowerCase();
+  const emailConfirmed = Boolean(
+    sbUser.email_confirmed_at ||
+      (sbUser as { confirmed_at?: string | null }).confirmed_at
+  );
+
+  // Read own profile governed by RLS ("Users can view own profile")
+  const { data: profileRow, error: profileErr } = await sb
+    .from('user_profiles')
+    .select('*')
+    .eq('id', sbUser.id)
+    .maybeSingle();
+
+  let profile: UserProfile | undefined = profileRow
+    ? mapUserProfile(profileRow as Record<string, unknown>)
+    : undefined;
+
+  if (!profile && !profileErr) {
+    // Auto-create standard 'employee' profile row only (RLS forbids inserting non-employee roles)
+    const fallbackName = String(
+      (sbUser.user_metadata as { full_name?: string } | undefined)?.full_name || ''
+    ).trim();
+    const { data: inserted } = await sb
+      .from('user_profiles')
+      .upsert(
+        {
+          id: sbUser.id,
+          email,
+          full_name: fallbackName,
+          role: 'employee',
+        },
+        { onConflict: 'id' }
+      )
+      .select()
+      .maybeSingle();
+
+    if (inserted) {
+      profile = mapUserProfile(inserted as Record<string, unknown>);
+    }
+  }
+
+  // Compatibility fallback: check admins table if email is confirmed
+  let effectiveRole: UserRole = profile?.role || 'employee';
+  if (effectiveRole === 'employee' && emailConfirmed) {
+    const { data: adminRow } = await sb
+      .from('admins')
+      .select('role')
+      .eq('auth_user_id', sbUser.id)
+      .maybeSingle();
+    if (adminRow?.role === 'super_admin' || adminRow?.role === 'admin') {
+      effectiveRole = adminRow.role;
+    } else if (email === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()) {
+      effectiveRole = 'super_admin';
+    }
+  }
+
+  return {
+    authenticated: true,
+    user: {
+      id: sbUser.id,
+      email,
+      emailConfirmed,
+    },
+    profile: profile
+      ? { ...profile, role: effectiveRole }
+      : {
+          id: sbUser.id,
+          email,
+          fullName: String(
+            (sbUser.user_metadata as { full_name?: string } | undefined)?.full_name || ''
+          ),
+          role: effectiveRole,
+        },
+  };
+}
+
+// ============================================================================
+// Authenticated Employee Portal Queries (Client RLS — Own Data Only)
+// ============================================================================
+
+export async function fetchEmployeeSelfPortal(userId: string): Promise<{
+  employee: Employee | null;
+  records: AttendanceRecord[];
+}> {
+  const { sb } = await requireAuthenticatedClient();
+
+  const { data: empRow, error: empErr } = await sb
+    .from('employees')
+    .select('*')
+    .eq('auth_user_id', userId)
+    .maybeSingle();
+
+  if (empErr) {
+    throw mapSupabaseDbError(empErr, 'تعذر قراءة بيانات الموظف.');
+  }
+
+  if (!empRow) {
+    return { employee: null, records: [] };
+  }
+
+  const employee = mapSupabaseEmployee(empRow as Record<string, unknown>);
+  const { data: attRows, error: attErr } = await sb
+    .from('attendance')
+    .select('*')
+    .eq('employee_id', employee.id)
+    .order('attendance_date', { ascending: false })
+    .limit(60);
+
+  if (attErr) {
+    throw mapSupabaseDbError(attErr, 'تعذر قراءة سجل الحضور الخاص بك.');
+  }
+
+  const records = (attRows || []).map((r) =>
+    mapSupabaseAttendance(r as Record<string, unknown>, employee.fullName)
+  );
+
+  return { employee, records };
+}
+
+// ============================================================================
+// Time & Public Attendance Operations
+// ============================================================================
 
 export async function fetchServerTime(): Promise<ServerTimeResponse> {
   const res = await fetch('/api/time', { cache: 'no-store' });
@@ -128,20 +511,34 @@ export async function fetchServerTime(): Promise<ServerTimeResponse> {
 }
 
 export async function fetchSettings(): Promise<AttendanceSettings> {
-  const res = await fetch('/api/supabase/settings', { cache: 'no-store' });
-  if (!res.ok) return DEFAULT_SETTINGS;
-  const row = await parseJsonResponse<Record<string, unknown>>(res, 'تعذر قراءة الإعدادات.');
-  return mapSupabaseSettings(row);
-}
+  try {
+    const res = await fetch('/api/supabase/settings', { cache: 'no-store' });
+    if (res.ok) {
+      const row = await parseJsonResponse<Record<string, unknown>>(res, 'تعذر قراءة الإعدادات.');
+      return mapSupabaseSettings(row);
+    }
+  } catch {
+    // Fallback below
+  }
 
-export async function saveSettings(settings: AttendanceSettings): Promise<void> {
-  const headers = await getSupabaseAuthHeader();
-  const res = await fetch('/api/supabase/admin/settings', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...headers },
-    body: JSON.stringify(settings),
-  });
-  await parseJsonResponse<Record<string, unknown>>(res, 'تعذر حفظ الإعدادات.');
+  try {
+    const sb = await getSupabaseBrowserClient();
+    if (sb) {
+      const { data: sessionData } = await sb.auth.getSession();
+      if (sessionData.session) {
+        const { data } = await sb
+          .from('attendance_settings')
+          .select('*')
+          .eq('id', 'default')
+          .maybeSingle();
+        if (data) return mapSupabaseSettings(data as Record<string, unknown>);
+      }
+    }
+  } catch {
+    // Fallback to default settings
+  }
+
+  return DEFAULT_SETTINGS;
 }
 
 export async function lookupEmployeeAttendance(email: string): Promise<LookupResult> {
@@ -209,18 +606,9 @@ export async function submitEmployeeAttendance(params: {
   };
 }
 
-export async function verifyAdminAccess(): Promise<boolean> {
-  try {
-    const headers = await getSupabaseAuthHeader();
-    const res = await fetch('/api/supabase/admin/verify', {
-      headers,
-      cache: 'no-store',
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
+// ============================================================================
+// Admin Dashboard CRUD (Authenticated Client + PostgreSQL RLS — Zero Secret Key)
+// ============================================================================
 
 export async function fetchAdminDashboard(): Promise<{
   employees: Employee[];
@@ -229,32 +617,54 @@ export async function fetchAdminDashboard(): Promise<{
   settings: AttendanceSettings;
   todayStr: string;
 }> {
-  const headers = await getSupabaseAuthHeader();
-  const res = await fetch('/api/supabase/admin/dashboard', { headers, cache: 'no-store' });
-  const data = await parseJsonResponse<{
-    employees?: Record<string, unknown>[];
-    attendance?: Record<string, unknown>[];
-    auditLogs?: Record<string, unknown>[];
-    settings?: Record<string, unknown> | null;
-    serverTime?: { dateStr?: string };
-  }>(res, 'تعذر تحميل بيانات لوحة التحكم.');
+  const { sb } = await requireAuthenticatedClient();
 
-  const employees = (data.employees || []).map(mapSupabaseEmployee);
+  const [empRes, attRes, auditRes, settingsRes, serverTime] = await Promise.all([
+    sb.from('employees').select('*').order('created_at', { ascending: false }),
+    sb.from('attendance').select('*').order('attendance_date', { ascending: false }).limit(1000),
+    sb.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(200),
+    sb.from('attendance_settings').select('*').eq('id', 'default').maybeSingle(),
+    fetchServerTime().catch(() => null),
+  ]);
+
+  if (empRes.error) {
+    throw mapSupabaseDbError(empRes.error, 'تعذر تحميل قائمة الموظفين.');
+  }
+  if (attRes.error) {
+    throw mapSupabaseDbError(attRes.error, 'تعذر تحميل سجلات الحضور.');
+  }
+  if (auditRes.error) {
+    throw mapSupabaseDbError(auditRes.error, 'تعذر تحميل سجل التدقيق.');
+  }
+  if (settingsRes.error) {
+    throw mapSupabaseDbError(settingsRes.error, 'تعذر تحميل إعدادات النظام.');
+  }
+
+  const employees = (empRes.data || []).map((row) =>
+    mapSupabaseEmployee(row as Record<string, unknown>)
+  );
   const empNameMap = new Map<string, string>();
   for (const e of employees) empNameMap.set(e.id, e.fullName);
 
-  const attendance = (data.attendance || []).map((row) =>
-    mapSupabaseAttendance(row, empNameMap.get(String(row.employee_id)) || 'موظف')
+  const attendance = (attRes.data || []).map((row) =>
+    mapSupabaseAttendance(
+      row as Record<string, unknown>,
+      empNameMap.get(String((row as Record<string, unknown>).employee_id)) || 'موظف'
+    )
   );
-  const auditLogs = (data.auditLogs || []).map(mapSupabaseAuditLog);
-  const settings = data.settings ? mapSupabaseSettings(data.settings) : DEFAULT_SETTINGS;
+  const auditLogs = (auditRes.data || []).map((row) =>
+    mapSupabaseAuditLog(row as Record<string, unknown>)
+  );
+  const settings = settingsRes.data
+    ? mapSupabaseSettings(settingsRes.data as Record<string, unknown>)
+    : DEFAULT_SETTINGS;
 
   return {
     employees,
     attendance,
     auditLogs,
     settings,
-    todayStr: data.serverTime?.dateStr || '',
+    todayStr: serverTime?.dateStr || getCairoDateString(),
   };
 }
 
@@ -263,14 +673,38 @@ export async function createEmployee(input: {
   email: string;
   department: string;
   isActive: boolean;
-}): Promise<void> {
-  const headers = await getSupabaseAuthHeader();
-  const res = await fetch('/api/supabase/admin/employees', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...headers },
-    body: JSON.stringify(input),
-  });
-  await parseJsonResponse<Record<string, unknown>>(res, 'تعذر إضافة الموظف.');
+}): Promise<Employee> {
+  const fullName = input.fullName.trim();
+  const normalizedEmail = input.email.trim().toLowerCase();
+  const department = input.department.trim() || 'عام';
+
+  if (fullName.length < 2) {
+    throw new Error('يجب أن يكون اسم الموظف حرفين على الأقل.');
+  }
+  if (!isValidEmailFormat(normalizedEmail)) {
+    throw new Error('يرجى إدخال بريد إلكتروني صحيح.');
+  }
+
+  const { sb } = await requireAuthenticatedClient();
+  const { data, error } = await sb
+    .from('employees')
+    .insert({
+      full_name: fullName,
+      email: normalizedEmail,
+      department,
+      is_active: Boolean(input.isActive),
+    })
+    .select()
+    .single();
+
+  if (error || !data) {
+    if (error?.code === '23505') {
+      throw new Error('يوجد موظف آخر مسجل بنفس البريد الإلكتروني بالفعل.');
+    }
+    throw mapSupabaseDbError(error, 'تعذر إضافة الموظف في قاعدة البيانات.');
+  }
+
+  return mapSupabaseEmployee(data as Record<string, unknown>);
 }
 
 export async function updateEmployee(
@@ -281,24 +715,69 @@ export async function updateEmployee(
     department: string;
     isActive: boolean;
   }
-): Promise<void> {
-  const headers = await getSupabaseAuthHeader();
-  const res = await fetch(`/api/supabase/admin/employees/${employee.id}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json', ...headers },
-    body: JSON.stringify(updates),
-  });
-  await parseJsonResponse<Record<string, unknown>>(res, 'تعذر تحديث بيانات الموظف.');
+): Promise<Employee> {
+  const fullName = updates.fullName.trim();
+  const normalizedEmail = updates.email.trim().toLowerCase();
+  const department = updates.department.trim() || 'عام';
+
+  if (fullName.length < 2) {
+    throw new Error('يجب أن يكون اسم الموظف حرفين على الأقل.');
+  }
+  if (!isValidEmailFormat(normalizedEmail)) {
+    throw new Error('يرجى إدخال بريد إلكتروني صحيح.');
+  }
+
+  const { sb } = await requireAuthenticatedClient();
+  const { data, error } = await sb
+    .from('employees')
+    .update({
+      full_name: fullName,
+      email: normalizedEmail,
+      department,
+      is_active: Boolean(updates.isActive),
+    })
+    .eq('id', employee.id)
+    .select()
+    .single();
+
+  if (error || !data) {
+    if (error?.code === '23505') {
+      throw new Error('يوجد موظف آخر مسجل بنفس البريد الإلكتروني.');
+    }
+    throw mapSupabaseDbError(error, 'تعذر تحديث بيانات الموظف.');
+  }
+
+  return mapSupabaseEmployee(data as Record<string, unknown>);
 }
 
-export async function toggleEmployeeActive(employee: Employee, isActive: boolean): Promise<void> {
-  const headers = await getSupabaseAuthHeader();
-  const res = await fetch(`/api/supabase/admin/employees/${employee.id}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json', ...headers },
-    body: JSON.stringify({ isActive }),
-  });
-  await parseJsonResponse<Record<string, unknown>>(res, 'تعذر تغيير حالة الموظف.');
+export async function toggleEmployeeActive(employee: Employee, isActive: boolean): Promise<Employee> {
+  const { sb } = await requireAuthenticatedClient();
+  const { data, error } = await sb
+    .from('employees')
+    .update({ is_active: Boolean(isActive) })
+    .eq('id', employee.id)
+    .select()
+    .single();
+
+  if (error || !data) {
+    throw mapSupabaseDbError(error, 'تعذر تغيير حالة الموظف.');
+  }
+
+  return mapSupabaseEmployee(data as Record<string, unknown>);
+}
+
+export async function deleteEmployee(employee: Employee): Promise<void> {
+  const { sb } = await requireAuthenticatedClient();
+  const { error } = await sb
+    .from('employees')
+    .delete()
+    .eq('id', employee.id)
+    .select('id')
+    .single();
+
+  if (error) {
+    throw mapSupabaseDbError(error, 'تعذر حذف الموظف من قاعدة البيانات.');
+  }
 }
 
 export async function correctAttendanceRecord(params: {
@@ -307,26 +786,191 @@ export async function correctAttendanceRecord(params: {
   checkOutDate: Date | null;
   status: AttendanceStatus;
   reason: string;
-}): Promise<void> {
+}): Promise<AttendanceRecord> {
   const { record, checkInDate, checkOutDate, status, reason } = params;
+  const trimmedReason = reason.trim();
 
-  if (!reason || reason.trim().length < 3) {
+  if (trimmedReason.length < 3) {
     throw new Error('يرجى كتابة سبب التعديل لحفظه في سجل التدقيق.');
   }
   if (checkOutDate && checkOutDate.getTime() < checkInDate.getTime()) {
     throw new Error('لا يمكن أن يكون وقت الانصراف قبل وقت الحضور.');
   }
 
-  const headers = await getSupabaseAuthHeader();
-  const res = await fetch(`/api/supabase/admin/attendance/${record.id}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json', ...headers },
-    body: JSON.stringify({
-      checkInIso: checkInDate.toISOString(),
-      checkOutIso: checkOutDate ? checkOutDate.toISOString() : null,
+  const { sb, user } = await requireAuthenticatedClient();
+  const workingMinutes = checkOutDate
+    ? Math.max(0, Math.round((checkOutDate.getTime() - checkInDate.getTime()) / 60_000))
+    : null;
+
+  const { data: updated, error: updateErr } = await sb
+    .from('attendance')
+    .update({
+      check_in: checkInDate.toISOString(),
+      check_out: checkOutDate ? checkOutDate.toISOString() : null,
+      working_minutes: workingMinutes,
       status,
-      reason,
-    }),
-  });
-  await parseJsonResponse<Record<string, unknown>>(res, 'تعذر حفظ التعديل.');
+      corrected_by_admin: true,
+      correction_note: trimmedReason,
+    })
+    .eq('id', record.id)
+    .select()
+    .single();
+
+  if (updateErr || !updated) {
+    throw mapSupabaseDbError(updateErr, 'تعذر حفظ تعديل سجل الحضور.');
+  }
+
+  const { error: auditErr } = await sb
+    .from('audit_logs')
+    .insert({
+      attendance_id: record.id,
+      employee_id: record.employeeId,
+      employee_name: record.employeeName,
+      attendance_date: record.attendanceDate,
+      admin_email: user.email || '',
+      admin_user_id: user.id,
+      reason: trimmedReason,
+      previous_values: {
+        check_in: record.checkIn ? new Date(record.checkIn).toISOString() : null,
+        check_out: record.checkOut ? new Date(record.checkOut).toISOString() : null,
+        status: record.status,
+      },
+      new_values: {
+        check_in: checkInDate.toISOString(),
+        check_out: checkOutDate ? checkOutDate.toISOString() : null,
+        status,
+      },
+    })
+    .select('id')
+    .single();
+
+  if (auditErr) {
+    throw mapSupabaseDbError(auditErr, 'تم تحديث السجل ولكن تعذر توثيق سجل التدقيق.');
+  }
+
+  return mapSupabaseAttendance(updated as Record<string, unknown>, record.employeeName);
+}
+
+export async function saveSettings(settings: AttendanceSettings): Promise<AttendanceSettings> {
+  const companyName = String(settings.companyName || '').trim();
+  const workStartTime = String(settings.workStartTime || '').trim();
+  const workEndTime = String(settings.workEndTime || '').trim();
+  const timezone = String(settings.timezone || '').trim();
+  const gracePeriodMinutes = Number(settings.gracePeriodMinutes);
+  const maxAccuracyMeters = Number(settings.maxAccuracyMeters);
+
+  if (companyName.length < 2) {
+    throw new Error('اسم الشركة غير صالح.');
+  }
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(workStartTime) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(workEndTime)) {
+    throw new Error('صيغة وقت العمل يجب أن تكون HH:MM (مثال 09:00).');
+  }
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: timezone });
+  } catch {
+    throw new Error('المنطقة الزمنية غير صالحة.');
+  }
+  if (!Number.isFinite(gracePeriodMinutes) || gracePeriodMinutes < 0 || gracePeriodMinutes > 180) {
+    throw new Error('فترة السماح يجب أن تكون بين 0 و 180 دقيقة.');
+  }
+  if (!Number.isFinite(maxAccuracyMeters) || maxAccuracyMeters < 10 || maxAccuracyMeters > 50000) {
+    throw new Error('أقصى دقة للموقع يجب أن تكون بين 10 و 50000 متر.');
+  }
+
+  const { sb } = await requireAuthenticatedClient();
+  const { data, error } = await sb
+    .from('attendance_settings')
+    .upsert(
+      {
+        id: 'default',
+        company_name: companyName,
+        work_start_time: workStartTime,
+        work_end_time: workEndTime,
+        grace_period_minutes: gracePeriodMinutes,
+        timezone,
+        require_location: Boolean(settings.requireLocation),
+        max_accuracy_meters: maxAccuracyMeters,
+      },
+      { onConflict: 'id' }
+    )
+    .select()
+    .single();
+
+  if (error || !data) {
+    throw mapSupabaseDbError(error, 'تعذر حفظ الإعدادات.');
+  }
+
+  return mapSupabaseSettings(data as Record<string, unknown>);
+}
+
+// ============================================================================
+// Role Management (Super Admin RLS)
+// ============================================================================
+
+export async function fetchUserProfiles(): Promise<UserProfile[]> {
+  const { sb } = await requireAuthenticatedClient();
+  const { data, error } = await sb
+    .from('user_profiles')
+    .select('*')
+    .order('created_at', { ascending: false });
+
+  if (error) {
+    throw mapSupabaseDbError(error, 'تعذر تحميل قائمة حسابات المستخدمين.');
+  }
+
+  return (data || []).map((r) => mapUserProfile(r as Record<string, unknown>));
+}
+
+export async function updateUserProfileRole(
+  target: UserProfile,
+  newRole: UserRole
+): Promise<UserProfile> {
+  const { sb } = await requireAuthenticatedClient();
+
+  const { data: updated, error: updateErr } = await sb
+    .from('user_profiles')
+    .update({ role: newRole })
+    .eq('id', target.id)
+    .select()
+    .single();
+
+  if (updateErr || !updated) {
+    throw mapSupabaseDbError(updateErr, 'تعذر تحديث صلاحية المستخدم.');
+  }
+
+  // Keep public.admins table synchronized under super_admin RLS
+  const targetEmail = target.email.trim().toLowerCase();
+  if (newRole === 'employee') {
+    await sb.from('admins').delete().eq('auth_user_id', target.id);
+    if (targetEmail) {
+      await sb.from('admins').delete().eq('email', targetEmail);
+    }
+  } else {
+    const { data: existingAdmin } = await sb
+      .from('admins')
+      .select('id')
+      .eq('auth_user_id', target.id)
+      .maybeSingle();
+
+    if (existingAdmin) {
+      const { error: admErr } = await sb
+        .from('admins')
+        .update({ role: newRole, email: targetEmail })
+        .eq('id', existingAdmin.id);
+      if (admErr) throw mapSupabaseDbError(admErr, 'تعذر مزامنة جدول الإدارة.');
+    } else {
+      const { error: admInsErr } = await sb
+        .from('admins')
+        .insert({
+          auth_user_id: target.id,
+          email: targetEmail,
+          role: newRole,
+        });
+      if (admInsErr && admInsErr.code !== '23505') {
+        throw mapSupabaseDbError(admInsErr, 'تعذر إضافة الصلاحية في جدول الإدارة.');
+      }
+    }
+  }
+
+  return mapUserProfile(updated as Record<string, unknown>);
 }

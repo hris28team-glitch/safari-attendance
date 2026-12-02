@@ -7,6 +7,7 @@ export interface RuntimeBackendConfig {
   provider: BackendProvider;
   supabaseUrl?: string;
   supabasePublishableKey?: string;
+  serverAdminEnabled?: boolean;
   missing?: string[];
   error?: string;
 }
@@ -22,36 +23,66 @@ function getBuildTimeEnvConfig(): { url: string; publishableKey: string } {
   return { url, publishableKey };
 }
 
+export function clearSupabaseConfigCache(): void {
+  cachedConfigPromise = null;
+}
+
 export async function getRuntimeConfig(): Promise<RuntimeBackendConfig> {
   if (!cachedConfigPromise) {
     cachedConfigPromise = fetch('/api/config', { cache: 'no-store' })
       .then(async (res) => {
         const payload = (await res.json().catch(() => null)) as Partial<RuntimeBackendConfig> | null;
-        if (res.ok && payload?.supabaseUrl && payload?.supabasePublishableKey) {
+        const buildEnv = getBuildTimeEnvConfig();
+
+        const resolvedUrl = payload?.supabaseUrl || buildEnv.url || '';
+        const resolvedPublishableKey =
+          payload?.supabasePublishableKey || buildEnv.publishableKey || '';
+
+        if (resolvedUrl && resolvedPublishableKey) {
           return {
             configured: true,
             provider: 'supabase' as const,
-            supabaseUrl: payload.supabaseUrl,
-            supabasePublishableKey: payload.supabasePublishableKey,
+            supabaseUrl: resolvedUrl,
+            supabasePublishableKey: resolvedPublishableKey,
+            serverAdminEnabled: Boolean(payload?.serverAdminEnabled),
           };
         }
 
-        const buildEnv = getBuildTimeEnvConfig();
         cachedConfigPromise = null;
+        const missing =
+          payload?.missing && payload.missing.length > 0
+            ? payload.missing
+            : [
+                ...(!resolvedUrl ? ['SUPABASE_URL / VITE_SUPABASE_URL'] : []),
+                ...(!resolvedPublishableKey
+                  ? ['SUPABASE_PUBLISHABLE_KEY / VITE_SUPABASE_PUBLISHABLE_KEY']
+                  : []),
+              ];
         return {
           configured: false,
           provider: 'supabase' as const,
-          supabaseUrl: payload?.supabaseUrl || buildEnv.url || undefined,
-          supabasePublishableKey: payload?.supabasePublishableKey || buildEnv.publishableKey || undefined,
-          missing: payload?.missing,
-          error: payload?.error || 'متغيرات اتصال Supabase غير مكتملة على الخادم.',
+          missing,
+          error:
+            payload?.error ||
+            `متغيرات اتصال Supabase غير مكتملة. المتغيرات الناقصة: ${missing.join(' ، ')}`,
         };
       })
       .catch(() => {
+        const buildEnv = getBuildTimeEnvConfig();
+        if (buildEnv.url && buildEnv.publishableKey) {
+          return {
+            configured: true,
+            provider: 'supabase' as const,
+            supabaseUrl: buildEnv.url,
+            supabasePublishableKey: buildEnv.publishableKey,
+            serverAdminEnabled: false,
+          };
+        }
         cachedConfigPromise = null;
         return {
           configured: false,
           provider: 'supabase' as const,
+          missing: ['SUPABASE_URL / VITE_SUPABASE_URL', 'SUPABASE_PUBLISHABLE_KEY / VITE_SUPABASE_PUBLISHABLE_KEY'],
           error: 'تعذر الاتصال بخادم التطبيق للحصول على إعدادات Supabase.',
         };
       });
@@ -69,6 +100,7 @@ export async function getSupabaseBrowserClient(): Promise<SupabaseClient | null>
       auth: {
         persistSession: true,
         autoRefreshToken: true,
+        detectSessionInUrl: true,
       },
     });
   }

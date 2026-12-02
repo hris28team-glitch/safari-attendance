@@ -14,6 +14,7 @@ import {
   Menu,
   RefreshCw,
   Settings,
+  Shield,
   UserCheck,
   UserX,
   Users,
@@ -22,8 +23,9 @@ import {
 import { getRuntimeConfig, getSupabaseBrowserClient } from '@/src/lib/supabase';
 import {
   fetchAdminDashboard,
+  fetchCurrentUserAccess,
   fetchSettings,
-  verifyAdminAccess,
+  logoutUserAccount,
 } from '@/src/services/attendanceService';
 import {
   formatCairoDateTime,
@@ -37,8 +39,10 @@ import {
   type UnifiedAttendanceRow,
 } from '@/src/components/admin/AttendanceTable';
 import { EmployeesManager } from '@/src/components/admin/EmployeesManager';
+import { EmployeeSelfPortalView } from '@/src/components/admin/EmployeeSelfPortalView';
 import { CorrectionDialog } from '@/src/components/admin/CorrectionDialog';
 import { SettingsPanel } from '@/src/components/admin/SettingsPanel';
+import { UserRolesManager } from '@/src/components/admin/UserRolesManager';
 import { Button } from '@/src/components/ui/button';
 import { Card, CardContent } from '@/src/components/ui/card';
 import {
@@ -47,18 +51,19 @@ import {
   type AttendanceSettings,
   type AuditLog,
   type Employee,
+  type UserProfile,
 } from '@/src/types/attendance';
 
-type AdminTab = 'overview' | 'employees' | 'exceptions' | 'audit' | 'settings';
+type AdminTab = 'overview' | 'employees' | 'exceptions' | 'audit' | 'roles' | 'settings';
 
 interface AdminPageProps {
   onNavigate: (path: string) => void;
 }
 
 export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
-  const [user, setUser] = useState<{ uid: string; email: string } | null>(null);
+  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const [emailConfirmed, setEmailConfirmed] = useState(true);
   const [authChecking, setAuthChecking] = useState(true);
-  const [isAuthorized, setIsAuthorized] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
@@ -70,6 +75,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [dataLoading, setDataLoading] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -81,8 +87,12 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
   // Correction Modal
   const [editingRecord, setEditingRecord] = useState<AttendanceRecord | null>(null);
 
+  const isAdminRole =
+    userProfile?.role === 'admin' || userProfile?.role === 'super_admin';
+
   const loadDashboard = useCallback(async (showSpinner = false) => {
     if (showSpinner) setRefreshing(true);
+    else setDataLoading((prev) => prev || employees.length === 0);
     try {
       const dash = await fetchAdminDashboard();
       setEmployees(dash.employees);
@@ -97,31 +107,16 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
     } catch (err) {
       setDataError(err instanceof Error ? err.message : 'تعذر تحميل بيانات لوحة التحكم.');
     } finally {
+      setDataLoading(false);
       if (showSpinner) setRefreshing(false);
     }
-  }, []);
+  }, [employees.length]);
 
   const evaluateSupabaseSession = useCallback(async (silent = false) => {
     const cfg = await getRuntimeConfig();
     if (!cfg.configured) {
-      setUser(null);
-      setIsAuthorized(false);
-      setAuthError(cfg.error || 'إعدادات اتصال Supabase غير مكتملة على الخادم.');
-      setAuthChecking(false);
-      return;
-    }
-
-    const sb = await getSupabaseBrowserClient();
-    if (!sb) {
-      setAuthChecking(false);
-      return;
-    }
-
-    const { data } = await sb.auth.getSession();
-    const sbUser = data.session?.user;
-    if (!sbUser) {
-      setUser(null);
-      setIsAuthorized(false);
+      setUserProfile(null);
+      setAuthError(cfg.error || 'متغيرات اتصال Supabase غير مكتملة.');
       setAuthChecking(false);
       return;
     }
@@ -130,22 +125,42 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
       setAuthChecking(true);
     }
 
-    const allowed = await verifyAdminAccess();
-    if (!allowed) {
-      await sb.auth.signOut();
-      setUser(null);
-      setIsAuthorized(false);
-      setAuthError(`الحساب (${sbUser.email || 'غير معروف'}) غير مصرح له بالوصول إلى لوحة الإدارة.`);
-    } else {
-      setUser((prev) =>
-        prev && prev.uid === sbUser.id && prev.email === (sbUser.email || '')
-          ? prev
-          : { uid: sbUser.id, email: sbUser.email || '' }
-      );
-      setIsAuthorized(true);
+    try {
+      const access = await fetchCurrentUserAccess();
+      if (!access.authenticated || !access.profile || !access.user) {
+        setUserProfile(null);
+        setEmailConfirmed(true);
+        setAuthError(
+          access.sessionExpired
+            ? 'انتهت صلاحية جلسة الدخول. يرجى تسجيل الدخول مجدداً.'
+            : null
+        );
+        setAuthChecking(false);
+        return;
+      }
+
+      setEmailConfirmed(access.user.emailConfirmed);
+      setUserProfile((prev) => {
+        if (
+          prev &&
+          prev.id === access.profile!.id &&
+          prev.email === access.profile!.email &&
+          prev.role === access.profile!.role &&
+          prev.fullName === access.profile!.fullName
+        ) {
+          return prev;
+        }
+        return access.profile!;
+      });
       setAuthError(null);
+    } catch (err) {
+      setUserProfile(null);
+      setAuthError(
+        err instanceof Error ? err.message : 'تعذر التحقق من جلسة المستخدم.'
+      );
+    } finally {
+      setAuthChecking(false);
     }
-    setAuthChecking(false);
   }, []);
 
   useEffect(() => {
@@ -162,7 +177,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
       const cfg = await getRuntimeConfig();
       if (!active) return;
       if (!cfg.configured) {
-        setAuthError(cfg.error || 'إعدادات اتصال Supabase غير مكتملة على الخادم.');
+        setAuthError(cfg.error || 'متغيرات اتصال Supabase غير مكتملة.');
         setAuthChecking(false);
         return;
       }
@@ -175,6 +190,14 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
 
       await evaluateSupabaseSession(false);
       const { data: listener } = sb.auth.onAuthStateChange((event) => {
+        if (event === 'SIGNED_OUT') {
+          setUserProfile(null);
+          setEmployees([]);
+          setAttendance([]);
+          setAuditLogs([]);
+          setAuthChecking(false);
+          return;
+        }
         void evaluateSupabaseSession(event === 'TOKEN_REFRESHED');
       });
       unsubSupabase = () => listener.subscription.unsubscribe();
@@ -189,7 +212,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
   }, [evaluateSupabaseSession]);
 
   useEffect(() => {
-    if (!isAuthorized || !user) return;
+    if (!isAdminRole || !userProfile || !emailConfirmed) return;
     void loadDashboard(false);
 
     const interval = window.setInterval(() => {
@@ -199,7 +222,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
     }, 60_000);
 
     return () => window.clearInterval(interval);
-  }, [isAuthorized, user?.uid, loadDashboard]);
+  }, [isAdminRole, userProfile?.id, emailConfirmed, loadDashboard]);
 
   const employeesMap = useMemo(() => {
     const map = new Map<string, Employee>();
@@ -315,7 +338,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
     });
   }, [attendance, activeEmployees, employeesMap, dateFilter, searchQuery, statusFilter]);
 
-  // Exceptions lists: Absent today + Forgot to check out (all dates where checkOut === null)
+  // Exceptions lists: Absent today + Forgot to check out
   const absentTodayList = useMemo(() => {
     const todayIds = new Set(
       attendance.filter((a) => a.attendanceDate === todayStr).map((a) => a.employeeId)
@@ -327,25 +350,27 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
     return attendance.filter((a) => a.checkOut === null);
   }, [attendance]);
 
+  const handleSignOut = async () => {
+    await logoutUserAccount();
+    setUserProfile(null);
+    setEmployees([]);
+    setAttendance([]);
+    setAuditLogs([]);
+    setAuthError(null);
+  };
+
   if (authChecking) {
     return (
       <div dir="rtl" className="min-h-screen bg-slate-50 flex items-center justify-center">
         <div className="flex items-center gap-3 text-slate-600 font-medium">
           <Loader2 className="h-5 w-5 animate-spin text-[#0F2744]" />
-          <span>جاري التحقق من جلسة الإدارة...</span>
+          <span>جاري التحقق من جلسة الدخول...</span>
         </div>
       </div>
     );
   }
 
-  const handleSignOut = async () => {
-    const sb = await getSupabaseBrowserClient();
-    await sb?.auth.signOut();
-    setUser(null);
-    setIsAuthorized(false);
-  };
-
-  if (!isAuthorized || !user) {
+  if (!userProfile) {
     return (
       <AdminLoginView
         companyName={settings.companyName}
@@ -356,11 +381,36 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
     );
   }
 
+  if (!emailConfirmed) {
+    return (
+      <AdminLoginView
+        companyName={settings.companyName}
+        onNavigate={onNavigate}
+        initialError="يرجى تأكيد البريد الإلكتروني أولاً قبل الوصول إلى البوابة."
+        onAuthenticated={() => evaluateSupabaseSession(false)}
+      />
+    );
+  }
+
+  // Protected Route: Non-admin authenticated users get Employee Self-Portal (never Admin Dashboard)
+  if (!isAdminRole) {
+    return (
+      <EmployeeSelfPortalView
+        companyName={settings.companyName}
+        timezone={settings.timezone}
+        profile={userProfile}
+        onNavigate={onNavigate}
+        onSignOut={handleSignOut}
+      />
+    );
+  }
+
   const navItems: { id: AdminTab; label: string; Icon: React.FC<{ className?: string }> }[] = [
     { id: 'overview', label: 'نظرة عامة والحضور', Icon: LayoutDashboard },
     { id: 'employees', label: 'إدارة الموظفين', Icon: Users },
     { id: 'exceptions', label: 'الغياب ونسيان الانصراف', Icon: CalendarClock },
     { id: 'audit', label: 'سجل التعديلات', Icon: History },
+    { id: 'roles', label: 'الحسابات والأدوار', Icon: Shield },
     { id: 'settings', label: 'الإعدادات والرابط', Icon: Settings },
   ];
 
@@ -396,8 +446,13 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
         </nav>
 
         <div className="p-4 border-t border-slate-200 space-y-3">
-          <div className="text-xs text-slate-500 truncate" dir="ltr" title={user.email || ''}>
-            {user.email}
+          <div className="space-y-0.5">
+            <div className="text-xs text-slate-500 truncate" dir="ltr" title={userProfile.email}>
+              {userProfile.email}
+            </div>
+            <div className="text-[11px] font-semibold text-[#0F2744]">
+              {userProfile.role === 'super_admin' ? 'مسؤول أعلى' : 'مسؤول'}
+            </div>
           </div>
           <Button
             type="button"
@@ -542,258 +597,276 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
             </div>
           )}
 
-          {/* TAB 1: OVERVIEW & ATTENDANCE TABLE */}
-          {activeTab === 'overview' && (
-            <div className="space-y-6">
-              {/* 6 Overview Statistic Cards */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3.5">
-                <Card>
-                  <CardContent className="p-4">
-                    <div className="flex items-center justify-between text-slate-500">
-                      <span className="text-xs font-semibold">إجمالي الموظفين</span>
-                      <Users className="h-4 w-4 text-slate-400" />
-                    </div>
-                    <p className="mt-2 text-2xl font-bold text-[#0F2744] tabular-nums">
-                      {stats.totalEmployees}
-                    </p>
-                    <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
-                      نشط: {stats.activeEmployeesCount}
-                    </p>
-                  </CardContent>
-                </Card>
-
-                <Card>
-                  <CardContent className="p-4">
-                    <div className="flex items-center justify-between text-slate-500">
-                      <span className="text-xs font-semibold">الحاضرون اليوم</span>
-                      <UserCheck className="h-4 w-4 text-emerald-600" />
-                    </div>
-                    <p className="mt-2 text-2xl font-bold text-emerald-700 tabular-nums">
-                      {stats.presentToday}
-                    </p>
-                    <p className="text-[11px] text-slate-500 mt-0.5">سجلوا حضوراً</p>
-                  </CardContent>
-                </Card>
-
-                <Card>
-                  <CardContent className="p-4">
-                    <div className="flex items-center justify-between text-slate-500">
-                      <span className="text-xs font-semibold">الغائبون اليوم</span>
-                      <UserX className="h-4 w-4 text-red-600" />
-                    </div>
-                    <p className="mt-2 text-2xl font-bold text-red-700 tabular-nums">
-                      {stats.absentToday}
-                    </p>
-                    <p className="text-[11px] text-slate-500 mt-0.5">من الموظفين النشطين</p>
-                  </CardContent>
-                </Card>
-
-                <Card>
-                  <CardContent className="p-4">
-                    <div className="flex items-center justify-between text-slate-500">
-                      <span className="text-xs font-semibold">يعملون حالياً</span>
-                      <Clock className="h-4 w-4 text-blue-600" />
-                    </div>
-                    <p className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
-                      {stats.currentlyWorking}
-                    </p>
-                    <p className="text-[11px] text-slate-500 mt-0.5">لم ينصرفوا بعد</p>
-                  </CardContent>
-                </Card>
-
-                <Card>
-                  <CardContent className="p-4">
-                    <div className="flex items-center justify-between text-slate-500">
-                      <span className="text-xs font-semibold">أكملوا الانصراف</span>
-                      <CheckCircle2 className="h-4 w-4 text-[#0F2744]" />
-                    </div>
-                    <p className="mt-2 text-2xl font-bold text-[#0F2744] tabular-nums">
-                      {stats.completedCheckouts}
-                    </p>
-                    <p className="text-[11px] text-slate-500 mt-0.5">دوام مكتمل اليوم</p>
-                  </CardContent>
-                </Card>
-
-                <Card>
-                  <CardContent className="p-4">
-                    <div className="flex items-center justify-between text-slate-500">
-                      <span className="text-xs font-semibold">المتأخرون اليوم</span>
-                      <AlertTriangle className="h-4 w-4 text-amber-600" />
-                    </div>
-                    <p className="mt-2 text-2xl font-bold text-amber-700 tabular-nums">
-                      {stats.lateEmployees}
-                    </p>
-                    <p className="text-[11px] text-slate-500 mt-0.5">
-                      بعد {settings.workStartTime} (+{settings.gracePeriodMinutes} د)
-                    </p>
-                  </CardContent>
-                </Card>
-              </div>
-
-              <AttendanceTable
-                rows={unifiedRows}
-                todayStr={todayStr}
-                timezone={settings.timezone}
-                searchQuery={searchQuery}
-                onSearchChange={setSearchQuery}
-                dateFilter={dateFilter}
-                onDateFilterChange={setDateFilter}
-                statusFilter={statusFilter}
-                onStatusFilterChange={setStatusFilter}
-                onEditRecord={(rec) => setEditingRecord(rec)}
-                employeesMap={employeesMap}
-              />
+          {dataLoading && employees.length === 0 && activeTab !== 'roles' && activeTab !== 'settings' ? (
+            <div className="rounded-xl border border-slate-200 bg-white p-12 flex items-center justify-center gap-2 text-slate-600 text-sm">
+              <Loader2 className="h-5 w-5 animate-spin text-[#0F2744]" />
+              <span>جاري تحميل بيانات لوحة التحكم من Supabase...</span>
             </div>
-          )}
-
-          {/* TAB 2: EMPLOYEES MANAGEMENT */}
-          {activeTab === 'employees' && (
-            <EmployeesManager
-              employees={employees}
-              onChanged={() => {
-                void loadDashboard(false);
-              }}
-            />
-          )}
-
-          {/* TAB 3: ABSENT & MISSING CHECKOUTS */}
-          {activeTab === 'exceptions' && (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              {/* Not Checked In Today */}
-              <Card>
-                <div className="p-5 border-b border-slate-200 flex items-center justify-between">
-                  <div>
-                    <h2 className="text-base font-bold text-slate-900">
-                      موظفون لم يسجلوا الحضور اليوم
-                    </h2>
-                    <p className="text-xs text-slate-500 font-mono-tabular mt-0.5">
-                      التاريخ: {todayStr}
-                    </p>
-                  </div>
-                  <span className="text-sm font-bold text-red-700 tabular-nums">
-                    {absentTodayList.length}
-                  </span>
-                </div>
-                <div className="divide-y divide-slate-100">
-                  {absentTodayList.length === 0 ? (
-                    <div className="p-8 text-center text-sm text-slate-500">
-                      جميع الموظفين النشطين سجلوا حضورهم اليوم.
-                    </div>
-                  ) : (
-                    absentTodayList.map((emp) => (
-                      <div key={emp.id} className="p-4 flex items-center justify-between gap-3">
-                        <div>
-                          <p className="font-semibold text-sm text-slate-900">{emp.fullName}</p>
-                          <p className="text-xs text-slate-500">{emp.department}</p>
+          ) : (
+            <>
+              {/* TAB 1: OVERVIEW & ATTENDANCE TABLE */}
+              {activeTab === 'overview' && (
+                <div className="space-y-6">
+                  {/* 6 Overview Statistic Cards */}
+                  <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3.5">
+                    <Card>
+                      <CardContent className="p-4">
+                        <div className="flex items-center justify-between text-slate-500">
+                          <span className="text-xs font-semibold">إجمالي الموظفين</span>
+                          <Users className="h-4 w-4 text-slate-400" />
                         </div>
-                        <span className="text-xs text-slate-500 font-mono-tabular" dir="ltr">
-                          {emp.email}
-                        </span>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </Card>
+                        <p className="mt-2 text-2xl font-bold text-[#0F2744] tabular-nums">
+                          {stats.totalEmployees}
+                        </p>
+                        <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                          نشط: {stats.activeEmployeesCount}
+                        </p>
+                      </CardContent>
+                    </Card>
 
-              {/* Forgot / Missing Check-outs */}
-              <Card>
-                <div className="p-5 border-b border-slate-200 flex items-center justify-between">
-                  <div>
-                    <h2 className="text-base font-bold text-slate-900">
-                      سجلات بدون تسجيل انصراف
-                    </h2>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      تشمل العاملين حالياً أو من نسوا تسجيل الانصراف في أيام سابقة
-                    </p>
+                    <Card>
+                      <CardContent className="p-4">
+                        <div className="flex items-center justify-between text-slate-500">
+                          <span className="text-xs font-semibold">الحاضرون اليوم</span>
+                          <UserCheck className="h-4 w-4 text-emerald-600" />
+                        </div>
+                        <p className="mt-2 text-2xl font-bold text-emerald-700 tabular-nums">
+                          {stats.presentToday}
+                        </p>
+                        <p className="text-[11px] text-slate-500 mt-0.5">سجلوا حضوراً</p>
+                      </CardContent>
+                    </Card>
+
+                    <Card>
+                      <CardContent className="p-4">
+                        <div className="flex items-center justify-between text-slate-500">
+                          <span className="text-xs font-semibold">الغائبون اليوم</span>
+                          <UserX className="h-4 w-4 text-red-600" />
+                        </div>
+                        <p className="mt-2 text-2xl font-bold text-red-700 tabular-nums">
+                          {stats.absentToday}
+                        </p>
+                        <p className="text-[11px] text-slate-500 mt-0.5">من الموظفين النشطين</p>
+                      </CardContent>
+                    </Card>
+
+                    <Card>
+                      <CardContent className="p-4">
+                        <div className="flex items-center justify-between text-slate-500">
+                          <span className="text-xs font-semibold">يعملون حالياً</span>
+                          <Clock className="h-4 w-4 text-blue-600" />
+                        </div>
+                        <p className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
+                          {stats.currentlyWorking}
+                        </p>
+                        <p className="text-[11px] text-slate-500 mt-0.5">لم ينصرفوا بعد</p>
+                      </CardContent>
+                    </Card>
+
+                    <Card>
+                      <CardContent className="p-4">
+                        <div className="flex items-center justify-between text-slate-500">
+                          <span className="text-xs font-semibold">أكملوا الانصراف</span>
+                          <CheckCircle2 className="h-4 w-4 text-[#0F2744]" />
+                        </div>
+                        <p className="mt-2 text-2xl font-bold text-[#0F2744] tabular-nums">
+                          {stats.completedCheckouts}
+                        </p>
+                        <p className="text-[11px] text-slate-500 mt-0.5">دوام مكتمل اليوم</p>
+                      </CardContent>
+                    </Card>
+
+                    <Card>
+                      <CardContent className="p-4">
+                        <div className="flex items-center justify-between text-slate-500">
+                          <span className="text-xs font-semibold">المتأخرون اليوم</span>
+                          <AlertTriangle className="h-4 w-4 text-amber-600" />
+                        </div>
+                        <p className="mt-2 text-2xl font-bold text-amber-700 tabular-nums">
+                          {stats.lateEmployees}
+                        </p>
+                        <p className="text-[11px] text-slate-500 mt-0.5">
+                          بعد {settings.workStartTime} (+{settings.gracePeriodMinutes} د)
+                        </p>
+                      </CardContent>
+                    </Card>
                   </div>
-                  <span className="text-sm font-bold text-amber-700 tabular-nums">
-                    {missingCheckoutsList.length}
-                  </span>
+
+                  <AttendanceTable
+                    rows={unifiedRows}
+                    todayStr={todayStr}
+                    timezone={settings.timezone}
+                    searchQuery={searchQuery}
+                    onSearchChange={setSearchQuery}
+                    dateFilter={dateFilter}
+                    onDateFilterChange={setDateFilter}
+                    statusFilter={statusFilter}
+                    onStatusFilterChange={setStatusFilter}
+                    onEditRecord={(rec) => setEditingRecord(rec)}
+                    employeesMap={employeesMap}
+                  />
                 </div>
-                <div className="divide-y divide-slate-100">
-                  {missingCheckoutsList.length === 0 ? (
-                    <div className="p-8 text-center text-sm text-slate-500">
-                      لا توجد سجلات مفتوحة بدون انصراف.
+              )}
+
+              {/* TAB 2: EMPLOYEES MANAGEMENT */}
+              {activeTab === 'employees' && (
+                <EmployeesManager
+                  employees={employees}
+                  onChanged={() => {
+                    void loadDashboard(false);
+                  }}
+                />
+              )}
+
+              {/* TAB 3: ABSENT & MISSING CHECKOUTS */}
+              {activeTab === 'exceptions' && (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                  {/* Not Checked In Today */}
+                  <Card>
+                    <div className="p-5 border-b border-slate-200 flex items-center justify-between">
+                      <div>
+                        <h2 className="text-base font-bold text-slate-900">
+                          موظفون لم يسجلوا الحضور اليوم
+                        </h2>
+                        <p className="text-xs text-slate-500 font-mono-tabular mt-0.5">
+                          التاريخ: {todayStr}
+                        </p>
+                      </div>
+                      <span className="text-sm font-bold text-red-700 tabular-nums">
+                        {absentTodayList.length}
+                      </span>
                     </div>
-                  ) : (
-                    missingCheckoutsList.map((rec) => {
-                      const emp = employeesMap.get(rec.employeeId);
-                      const isPast = rec.attendanceDate < todayStr;
-                      return (
-                        <div key={rec.id} className="p-4 flex items-center justify-between gap-3">
-                          <div>
-                            <p className="font-semibold text-sm text-slate-900">
-                              {emp?.fullName || rec.employeeName}
-                            </p>
-                            <p className="text-xs text-slate-500 font-mono-tabular">
-                              {rec.attendanceDate} · حضور:{' '}
-                              {formatCairoTime(rec.checkIn, settings.timezone)}
-                              {isPast ? ' · (نسيان انصراف)' : ' · (يعمل حالياً)'}
-                            </p>
+                    <div className="divide-y divide-slate-100">
+                      {absentTodayList.length === 0 ? (
+                        <div className="p-8 text-center text-sm text-slate-500">
+                          جميع الموظفين النشطين سجلوا حضورهم اليوم.
+                        </div>
+                      ) : (
+                        absentTodayList.map((emp) => (
+                          <div key={emp.id} className="p-4 flex items-center justify-between gap-3">
+                            <div>
+                              <p className="font-semibold text-sm text-slate-900">{emp.fullName}</p>
+                              <p className="text-xs text-slate-500">{emp.department}</p>
+                            </div>
+                            <span className="text-xs text-slate-500 font-mono-tabular" dir="ltr">
+                              {emp.email}
+                            </span>
                           </div>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() => setEditingRecord(rec)}
-                          >
-                            <Edit3 className="h-3.5 w-3.5" />
-                            تصحيح
-                          </Button>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              </Card>
-            </div>
-          )}
+                        ))
+                      )}
+                    </div>
+                  </Card>
 
-          {/* TAB 4: AUDIT TRAIL */}
-          {activeTab === 'audit' && (
-            <Card>
-              <div className="p-5 border-b border-slate-200 flex items-center justify-between">
-                <div>
-                  <h2 className="text-base font-bold text-slate-900">سجل تدقيق التعديلات الإدارية</h2>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    سجل غير قابل للتعديل أو الحذف يوثق كافة التصحيحات اليدوية
-                  </p>
-                </div>
-                <ClipboardList className="h-5 w-5 text-slate-400" />
-              </div>
-              <div className="divide-y divide-slate-100">
-                {auditLogs.length === 0 ? (
-                  <div className="p-10 text-center text-sm text-slate-500">
-                    لم يتم إجراء أي تعديلات يدوية على سجلات الحضور حتى الآن.
-                  </div>
-                ) : (
-                  auditLogs.map((log) => (
-                    <div key={log.id} className="p-4 sm:p-5 space-y-1.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-bold text-sm text-slate-900">
-                          {log.employeeName} ({log.attendanceDate})
-                        </span>
-                        <span className="text-xs text-slate-500 font-mono-tabular">
-                          {formatCairoDateTime(log.createdAt, settings.timezone)}
-                        </span>
+                  {/* Forgot / Missing Check-outs */}
+                  <Card>
+                    <div className="p-5 border-b border-slate-200 flex items-center justify-between">
+                      <div>
+                        <h2 className="text-base font-bold text-slate-900">
+                          سجلات بدون تسجيل انصراف
+                        </h2>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          تشمل العاملين حالياً أو من نسوا تسجيل الانصراف في أيام سابقة
+                        </p>
                       </div>
-                      <p className="text-sm text-slate-700">السبب: {log.reason}</p>
-                      <p className="text-xs text-slate-500" dir="ltr">
-                        By: {log.adminEmail}
+                      <span className="text-sm font-bold text-amber-700 tabular-nums">
+                        {missingCheckoutsList.length}
+                      </span>
+                    </div>
+                    <div className="divide-y divide-slate-100">
+                      {missingCheckoutsList.length === 0 ? (
+                        <div className="p-8 text-center text-sm text-slate-500">
+                          لا توجد سجلات مفتوحة بدون انصراف.
+                        </div>
+                      ) : (
+                        missingCheckoutsList.map((rec) => {
+                          const emp = employeesMap.get(rec.employeeId);
+                          const isPast = rec.attendanceDate < todayStr;
+                          return (
+                            <div key={rec.id} className="p-4 flex items-center justify-between gap-3">
+                              <div>
+                                <p className="font-semibold text-sm text-slate-900">
+                                  {emp?.fullName || rec.employeeName}
+                                </p>
+                                <p className="text-xs text-slate-500 font-mono-tabular">
+                                  {rec.attendanceDate} · حضور:{' '}
+                                  {formatCairoTime(rec.checkIn, settings.timezone)}
+                                  {isPast ? ' · (نسيان انصراف)' : ' · (يعمل حالياً)'}
+                                </p>
+                              </div>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={() => setEditingRecord(rec)}
+                              >
+                                <Edit3 className="h-3.5 w-3.5" />
+                                تصحيح
+                              </Button>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </Card>
+                </div>
+              )}
+
+              {/* TAB 4: AUDIT TRAIL */}
+              {activeTab === 'audit' && (
+                <Card>
+                  <div className="p-5 border-b border-slate-200 flex items-center justify-between">
+                    <div>
+                      <h2 className="text-base font-bold text-slate-900">سجل تدقيق التعديلات الإدارية</h2>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        سجل غير قابل للتعديل أو الحذف يوثق كافة التصحيحات اليدوية
                       </p>
                     </div>
-                  ))
-                )}
-              </div>
-            </Card>
-          )}
+                    <ClipboardList className="h-5 w-5 text-slate-400" />
+                  </div>
+                  <div className="divide-y divide-slate-100">
+                    {auditLogs.length === 0 ? (
+                      <div className="p-10 text-center text-sm text-slate-500">
+                        لم يتم إجراء أي تعديلات يدوية على سجلات الحضور حتى الآن.
+                      </div>
+                    ) : (
+                      auditLogs.map((log) => (
+                        <div key={log.id} className="p-4 sm:p-5 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-bold text-sm text-slate-900">
+                              {log.employeeName} ({log.attendanceDate})
+                            </span>
+                            <span className="text-xs text-slate-500 font-mono-tabular">
+                              {formatCairoDateTime(log.createdAt, settings.timezone)}
+                            </span>
+                          </div>
+                          <p className="text-sm text-slate-700">السبب: {log.reason}</p>
+                          <p className="text-xs text-slate-500" dir="ltr">
+                            By: {log.adminEmail}
+                          </p>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </Card>
+              )}
 
-          {/* TAB 5: SETTINGS */}
-          {activeTab === 'settings' && (
-            <SettingsPanel
-              settings={settings}
-              onSettingsUpdated={(next) => setSettings(next)}
-            />
+              {/* TAB 5: USER ROLES MANAGEMENT */}
+              {activeTab === 'roles' && (
+                <UserRolesManager
+                  currentUserId={userProfile.id}
+                  currentUserRole={userProfile.role}
+                  timezone={settings.timezone}
+                />
+              )}
+
+              {/* TAB 6: SETTINGS */}
+              {activeTab === 'settings' && (
+                <SettingsPanel
+                  settings={settings}
+                  onSettingsUpdated={(next) => setSettings(next)}
+                />
+              )}
+            </>
           )}
         </main>
       </div>

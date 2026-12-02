@@ -67,10 +67,16 @@ export function getSupabaseConfig() {
     ''
   ).trim();
 
-  const missing: string[] = [];
-  if (!url) missing.push('SUPABASE_URL');
-  if (!publishableKey) missing.push('SUPABASE_PUBLISHABLE_KEY (أو SUPABASE_ANON_KEY)');
-  if (!secretKey) missing.push('SUPABASE_SECRET_KEY (أو SUPABASE_SERVICE_ROLE_KEY)');
+  const missingClient: string[] = [];
+  if (!url) missingClient.push('SUPABASE_URL (أو VITE_SUPABASE_URL)');
+  if (!publishableKey) {
+    missingClient.push('SUPABASE_PUBLISHABLE_KEY (أو VITE_SUPABASE_PUBLISHABLE_KEY / SUPABASE_ANON_KEY)');
+  }
+
+  const missingServer: string[] = [...missingClient];
+  if (!secretKey) {
+    missingServer.push('SUPABASE_SECRET_KEY (أو SUPABASE_SERVICE_ROLE_KEY)');
+  }
 
   return {
     url,
@@ -78,7 +84,8 @@ export function getSupabaseConfig() {
     secretKey,
     enabled: Boolean(url && secretKey),
     clientConfigured: Boolean(url && publishableKey),
-    missing,
+    missingClient,
+    missing: missingServer,
   };
 }
 
@@ -384,13 +391,15 @@ export function createApiApp(options?: HealthDiagnosticsProvider): Express {
     const sb = getSupabaseAdmin();
     const tableCheck = sb
       ? await checkSupabaseTablesReady(sb)
-      : { ready: false, error: 'Supabase environment variables are not configured.' };
+      : { ready: false, error: 'Server secret key not configured.' };
     const extra = options?.getExtraHealth ? await options.getExtraHealth() : {};
     res.json({
-      ok: cfg.enabled && tableCheck.ready,
+      ok: cfg.clientConfigured && (!cfg.enabled || tableCheck.ready),
       timezone: TIMEZONE,
       provider: 'supabase',
-      configured: cfg.enabled && cfg.clientConfigured,
+      configured: cfg.clientConfigured,
+      serverAdminEnabled: cfg.enabled,
+      missingClient: cfg.missingClient.length > 0 ? cfg.missingClient : undefined,
       missing: cfg.missing.length > 0 ? cfg.missing : undefined,
       tablesReady: tableCheck.ready,
       tablesError: tableCheck.ready ? undefined : tableCheck.error,
@@ -398,23 +407,25 @@ export function createApiApp(options?: HealthDiagnosticsProvider): Express {
     });
   });
 
-  // Public runtime backend mode & non-secret client config (Supabase-only)
+  // Public runtime backend mode & non-secret client config (never requires secret key)
   app.get('/api/config', (_req: Request, res: Response) => {
     const cfg = getSupabaseConfig();
-    if (cfg.enabled && cfg.clientConfigured) {
+    if (cfg.clientConfigured) {
       return res.json({
         configured: true,
         provider: 'supabase',
         supabaseUrl: cfg.url,
         supabasePublishableKey: cfg.publishableKey,
+        serverAdminEnabled: cfg.enabled,
+        missingServer: cfg.enabled ? undefined : cfg.missing,
       });
     }
-    const missingLabel = cfg.missing.join(' ، ');
+    const missingLabel = cfg.missingClient.join(' ، ');
     return res.status(503).json({
       configured: false,
       provider: 'supabase',
-      missing: cfg.missing,
-      error: `متغيرات اتصال Supabase غير مكتملة على الخادم. يرجى إضافة المتغيرات التالية في إعدادات الاستضافة (Environment Variables): ${missingLabel}`,
+      missing: cfg.missingClient,
+      error: `متغيرات اتصال Supabase غير مكتملة على الخادم. يرجى إضافة: ${missingLabel}`,
     });
   });
 
@@ -820,6 +831,29 @@ export function createApiApp(options?: HealthDiagnosticsProvider): Express {
         return res.status(500).json({ error: 'تعذر تحديث بيانات الموظف.' });
       }
       return res.json(data);
+    }
+  );
+
+  app.delete(
+    '/api/supabase/admin/employees/:id',
+    requireSupabaseAdmin,
+    async (req: SupabaseAdminRequest, res: Response) => {
+      const sb = getSupabaseAdmin()!;
+      const { id } = req.params;
+      const { data, error } = await sb
+        .from('employees')
+        .delete()
+        .eq('id', id)
+        .select('id')
+        .maybeSingle();
+
+      if (error) {
+        return res.status(500).json({ error: 'تعذر حذف الموظف.' });
+      }
+      if (!data) {
+        return res.status(404).json({ error: 'الموظف غير موجود.' });
+      }
+      return res.json({ deleted: true, id: data.id });
     }
   );
 

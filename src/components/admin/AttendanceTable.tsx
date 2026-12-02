@@ -1,6 +1,9 @@
-import React from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowUpDown,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Download,
   Edit3,
@@ -30,6 +33,13 @@ import type {
   DashboardDisplayStatus,
   Employee,
 } from '@/src/types/attendance';
+
+export type AttendanceSortOption =
+  | 'date_desc'
+  | 'date_asc'
+  | 'name_asc'
+  | 'checkin_asc'
+  | 'checkin_desc';
 
 export interface UnifiedAttendanceRow {
   rowKey: string;
@@ -100,14 +110,56 @@ export const AttendanceTable: React.FC<AttendanceTableProps> = ({
   onStatusFilterChange,
   onEditRecord,
 }) => {
-  const [nowMs, setNowMs] = React.useState(() => Date.now());
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [sortBy, setSortBy] = useState<AttendanceSortOption>('date_desc');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
 
-  React.useEffect(() => {
+  useEffect(() => {
     const id = window.setInterval(() => {
       setNowMs(Date.now());
     }, 30_000);
     return () => window.clearInterval(id);
   }, []);
+
+  const sortedRows = useMemo(() => {
+    const copy = [...rows];
+    copy.sort((a, b) => {
+      if (sortBy === 'name_asc') {
+        return a.employeeName.localeCompare(b.employeeName, 'ar');
+      }
+      if (sortBy === 'date_asc') {
+        const cmp = a.attendanceDate.localeCompare(b.attendanceDate);
+        return cmp !== 0 ? cmp : a.employeeName.localeCompare(b.employeeName, 'ar');
+      }
+      if (sortBy === 'checkin_asc' || sortBy === 'checkin_desc') {
+        const aMs = a.record?.checkIn ? new Date(a.record.checkIn).getTime() : Number.MAX_SAFE_INTEGER;
+        const bMs = b.record?.checkIn ? new Date(b.record.checkIn).getTime() : Number.MAX_SAFE_INTEGER;
+        return sortBy === 'checkin_asc' ? aMs - bMs : bMs - aMs;
+      }
+      // Default: date_desc, with checked-in records before synthetic absent rows
+      const cmp = b.attendanceDate.localeCompare(a.attendanceDate);
+      if (cmp !== 0) return cmp;
+      if (Boolean(a.record) !== Boolean(b.record)) return a.record ? -1 : 1;
+      const aIn = a.record?.checkIn ? new Date(a.record.checkIn).getTime() : 0;
+      const bIn = b.record?.checkIn ? new Date(b.record.checkIn).getTime() : 0;
+      return bIn - aIn;
+    });
+    return copy;
+  }, [rows, sortBy]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [searchQuery, dateFilter, statusFilter, sortBy, pageSize]);
+
+  const totalPages = Math.max(1, Math.ceil(sortedRows.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+
+  const pagedRows = useMemo(() => {
+    const start = (safePage - 1) * pageSize;
+    return sortedRows.slice(start, start + pageSize);
+  }, [sortedRows, safePage, pageSize]);
+
   const handleExportCsv = () => {
     const headers = [
       'اسم الموظف',
@@ -125,7 +177,7 @@ export const AttendanceTable: React.FC<AttendanceTableProps> = ({
       'تعديل إداري',
     ];
 
-    const csvRows = rows.map((row) => {
+    const csvRows = sortedRows.map((row) => {
       const rec = row.record;
       const inMap = rec ? getGoogleMapsUrl(rec.checkInLatitude, rec.checkInLongitude) : null;
       const outMap = rec ? getGoogleMapsUrl(rec.checkOutLatitude, rec.checkOutLongitude) : null;
@@ -152,9 +204,9 @@ export const AttendanceTable: React.FC<AttendanceTableProps> = ({
 
   return (
     <div className="space-y-4">
-      {/* Filter & Export Toolbar */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 flex-1">
+      {/* Filter, Sort & Export Toolbar */}
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 flex-1">
           <div className="relative">
             <Search className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
             <Input
@@ -181,7 +233,7 @@ export const AttendanceTable: React.FC<AttendanceTableProps> = ({
                 variant="outline"
                 size="sm"
                 onClick={() => onDateFilterChange('')}
-                className="h-10 px-3"
+                className="h-10 px-3 shrink-0"
               >
                 كل التواريخ
               </Button>
@@ -191,7 +243,7 @@ export const AttendanceTable: React.FC<AttendanceTableProps> = ({
                 variant="outline"
                 size="sm"
                 onClick={() => onDateFilterChange(todayStr)}
-                className="h-10 px-3"
+                className="h-10 px-3 shrink-0"
               >
                 اليوم
               </Button>
@@ -211,13 +263,27 @@ export const AttendanceTable: React.FC<AttendanceTableProps> = ({
               <SelectItem value="missing_checkout">لم يسجل انصراف</SelectItem>
             </SelectContent>
           </Select>
+
+          <Select value={sortBy} onValueChange={(v) => setSortBy(v as AttendanceSortOption)}>
+            <SelectTrigger className="h-10">
+              <ArrowUpDown className="h-3.5 w-3.5 text-slate-400 ml-1" />
+              <SelectValue placeholder="الترتيب" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="date_desc">الأحدث أولاً</SelectItem>
+              <SelectItem value="date_asc">الأقدم أولاً</SelectItem>
+              <SelectItem value="name_asc">الاسم (أ - ي)</SelectItem>
+              <SelectItem value="checkin_asc">الأبكر حضوراً</SelectItem>
+              <SelectItem value="checkin_desc">الأكثر تأخراً</SelectItem>
+            </SelectContent>
+          </Select>
         </div>
 
         <Button
           type="button"
           variant="outline"
           onClick={handleExportCsv}
-          disabled={rows.length === 0}
+          disabled={sortedRows.length === 0}
           className="h-10 shrink-0"
         >
           <Download className="h-4 w-4" />
@@ -243,7 +309,7 @@ export const AttendanceTable: React.FC<AttendanceTableProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {rows.length === 0 ? (
+              {pagedRows.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="py-12 px-4 text-center text-slate-500">
                     <div className="flex flex-col items-center gap-2">
@@ -256,7 +322,7 @@ export const AttendanceTable: React.FC<AttendanceTableProps> = ({
                   </td>
                 </tr>
               ) : (
-                rows.map((row) => {
+                pagedRows.map((row) => {
                   const rec = row.record;
                   const meta = STATUS_META[row.displayStatus];
                   const inUrl = rec
@@ -412,6 +478,59 @@ export const AttendanceTable: React.FC<AttendanceTableProps> = ({
             </tbody>
           </table>
         </div>
+
+        {/* Pagination Controls */}
+        {sortedRows.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50/70 px-4 py-3 text-xs text-slate-600">
+            <div className="flex items-center gap-3">
+              <span className="tabular-nums">
+                عرض {(safePage - 1) * pageSize + 1} -{' '}
+                {Math.min(safePage * pageSize, sortedRows.length)} من {sortedRows.length} سجل
+              </span>
+              <Select
+                value={String(pageSize)}
+                onValueChange={(v) => setPageSize(Number(v))}
+              >
+                <SelectTrigger className="h-8 w-24 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="10">10 / صفحة</SelectItem>
+                  <SelectItem value="25">25 / صفحة</SelectItem>
+                  <SelectItem value="50">50 / صفحة</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={safePage <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="h-8 px-2.5"
+              >
+                <ChevronRight className="h-4 w-4" />
+                السابق
+              </Button>
+              <span className="px-2 font-semibold tabular-nums">
+                {safePage} / {totalPages}
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={safePage >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                className="h-8 px-2.5"
+              >
+                التالي
+                <ChevronLeft className="h-4 w-4" />
+              </Button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

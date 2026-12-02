@@ -175,32 +175,48 @@ async function ensureSupabaseSchema(): Promise<{
   }
 
   const alreadyReady = await checkSupabaseTablesReady(sb);
-  if (alreadyReady.ready) {
-    // Non-destructively ensure admins RLS has no infinite recursion if DB credentials are available
+  if (!alreadyReady.ready) {
+    const migrationPath = path.resolve(__dirname, 'supabase', 'migrations', '001_initial_schema.sql');
+    if (!fs.existsSync(migrationPath)) {
+      return { tablesReady: false, migrated: false, migrationError: 'Migration file not found.' };
+    }
+    const sql = fs.readFileSync(migrationPath, 'utf8');
+    const result = await runSqlOnSupabase(sql, cfg.url);
+    if (!result.ok) {
+      return {
+        tablesReady: false,
+        migrated: false,
+        migrationError: result.errors.length > 0 ? result.errors.join(' | ') : undefined,
+      };
+    }
+  }
+
+  // Ensure migration 002 (user_profiles, employee linking & non-recursive RLS) is applied
+  const { error: profilesErr } = await sb.from('user_profiles').select('id').limit(1);
+  if (profilesErr) {
+    const mig2Path = path.resolve(__dirname, 'supabase', 'migrations', '002_auth_profiles_and_rls.sql');
+    if (fs.existsSync(mig2Path)) {
+      const sql2 = fs.readFileSync(mig2Path, 'utf8');
+      const res2 = await runSqlOnSupabase(sql2, cfg.url);
+      if (!res2.ok) {
+        return {
+          tablesReady: true,
+          migrated: false,
+          migrationError: res2.errors.length > 0 ? res2.errors.join(' | ') : undefined,
+        };
+      }
+      await new Promise((r) => setTimeout(r, 400));
+      return { tablesReady: true, migrated: true };
+    }
+  } else {
     const projectRef = extractSupabaseProjectRef(cfg.url);
     if ((process.env.SUPABASE_ACCESS_TOKEN || '').trim() || collectDatabaseConnectionCandidates(projectRef).length > 0) {
       await runSqlOnSupabase(ADMINS_RLS_PATCH_SQL, cfg.url).catch(() => {});
     }
-    return { tablesReady: true, migrated: false };
   }
 
-  const migrationPath = path.resolve(__dirname, 'supabase', 'migrations', '001_initial_schema.sql');
-  if (!fs.existsSync(migrationPath)) {
-    return { tablesReady: false, migrated: false, migrationError: 'Migration file not found.' };
-  }
-  const sql = fs.readFileSync(migrationPath, 'utf8');
-  const result = await runSqlOnSupabase(sql, cfg.url);
-  if (result.ok) {
-    await new Promise((r) => setTimeout(r, 400));
-    const readyNow = await checkSupabaseTablesReady(sb);
-    return { tablesReady: readyNow.ready, migrated: true, migrationError: readyNow.error };
-  }
-
-  return {
-    tablesReady: false,
-    migrated: false,
-    migrationError: result.errors.length > 0 ? result.errors.join(' | ') : undefined,
-  };
+  const readyFinal = await checkSupabaseTablesReady(sb);
+  return { tablesReady: readyFinal.ready, migrated: !alreadyReady.ready, migrationError: readyFinal.error };
 }
 
 async function startServer() {

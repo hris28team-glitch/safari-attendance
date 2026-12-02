@@ -8,15 +8,25 @@ import {
   KeyRound,
   Loader2,
   Lock,
+  MailCheck,
+  UserPlus,
 } from 'lucide-react';
-import { getRuntimeConfig, getSupabaseBrowserClient } from '@/src/lib/supabase';
-import { verifyAdminAccess } from '@/src/services/attendanceService';
+import { getRuntimeConfig } from '@/src/lib/supabase';
+import {
+  AuthActionError,
+  loginUserAccount,
+  registerUserAccount,
+  resendConfirmationEmail,
+  sendPasswordReset,
+} from '@/src/services/attendanceService';
 import { isValidEmailFormat } from '@/src/lib/utils';
 import { CompanyLogo } from '@/src/components/CompanyLogo';
 import { Button } from '@/src/components/ui/button';
 import { Card, CardContent } from '@/src/components/ui/card';
 import { Input } from '@/src/components/ui/input';
 import { Label } from '@/src/components/ui/label';
+
+type AuthMode = 'login' | 'register';
 
 interface AdminLoginViewProps {
   companyName: string;
@@ -31,13 +41,20 @@ export const AdminLoginView: React.FC<AdminLoginViewProps> = ({
   initialError = null,
   onAuthenticated,
 }) => {
+  const [mode, setMode] = useState<AuthMode>('login');
+  const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+
   const [loading, setLoading] = useState(false);
   const [resetSending, setResetSending] = useState(false);
+  const [resendingConfirm, setResendingConfirm] = useState(false);
+  const [pendingConfirmEmail, setPendingConfirmEmail] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(initialError);
+  const [configWarning, setConfigWarning] = useState<string | null>(null);
 
   useEffect(() => {
     if (initialError) {
@@ -45,12 +62,39 @@ export const AdminLoginView: React.FC<AdminLoginViewProps> = ({
     }
   }, [initialError]);
 
-  const handleEmailPasswordLogin = async (e: React.FormEvent) => {
+  useEffect(() => {
+    let active = true;
+    void getRuntimeConfig().then((cfg) => {
+      if (!active) return;
+      if (!cfg.configured) {
+        setConfigWarning(cfg.error || 'إعدادات اتصال Supabase غير مكتملة.');
+      } else {
+        setConfigWarning(null);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const switchMode = (nextMode: AuthMode) => {
+    setMode(nextMode);
+    setError(null);
+    setInfoMsg(null);
+    setPendingConfirmEmail(null);
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setInfoMsg(null);
+    setPendingConfirmEmail(null);
 
     const normalizedEmail = email.trim().toLowerCase();
+    if (mode === 'register' && fullName.trim().length < 2) {
+      setError('يرجى إدخال الاسم الكامل (حرفين على الأقل).');
+      return;
+    }
     if (!isValidEmailFormat(normalizedEmail)) {
       setError('يرجى إدخال بريد إلكتروني صحيح.');
       return;
@@ -59,54 +103,73 @@ export const AdminLoginView: React.FC<AdminLoginViewProps> = ({
       setError('يجب أن تتكون كلمة المرور من 6 أحرف على الأقل.');
       return;
     }
+    if (mode === 'register' && password !== confirmPassword) {
+      setError('كلمتا المرور غير متطابقتين.');
+      return;
+    }
 
     setLoading(true);
     try {
-      const cfg = await getRuntimeConfig();
-      if (!cfg.configured) {
-        setError(cfg.error || 'إعدادات اتصال Supabase غير مكتملة على الخادم.');
-        return;
-      }
+      if (mode === 'register') {
+        const res = await registerUserAccount({
+          fullName,
+          email: normalizedEmail,
+          password,
+        });
 
-      const sb = await getSupabaseBrowserClient();
-      if (!sb) {
-        setError('تعذر تهيئة اتصال Supabase.');
-        return;
-      }
+        if (res.requiresEmailConfirmation) {
+          setPendingConfirmEmail(res.email);
+          setInfoMsg(
+            `تم إنشاء الحساب بنجاح (${res.email}) بصلاحية موظف قياسية. يرجى تأكيد بريدك الإلكتروني عبر الرابط المرسل إليك ثم تسجيل الدخول.`
+          );
+          setMode('login');
+          setPassword('');
+          setConfirmPassword('');
+          return;
+        }
 
-      const { data, error: sbErr } = await sb.auth.signInWithPassword({
-        email: normalizedEmail,
-        password,
-      });
-
-      if (sbErr || !data.user) {
-        const msg = sbErr?.message?.toLowerCase() || '';
-        if (msg.includes('email not confirmed')) {
-          setError('يرجى تأكيد البريد الإلكتروني لحساب الإدارة من Supabase Auth أولاً.');
-        } else {
-          setError('البريد الإلكتروني أو كلمة المرور غير صحيحة.');
+        if (onAuthenticated) {
+          await onAuthenticated();
         }
         return;
       }
 
-      const isAuthorized = await verifyAdminAccess();
-      if (!isAuthorized) {
-        await sb.auth.signOut();
-        setError(`الحساب (${data.user.email || 'غير معروف'}) غير مخول بصلاحيات الإدارة.`);
-        return;
-      }
-
+      await loginUserAccount({ email: normalizedEmail, password });
       if (onAuthenticated) {
         await onAuthenticated();
       }
     } catch (err) {
+      if (err instanceof AuthActionError && err.needsEmailConfirmation) {
+        setPendingConfirmEmail(normalizedEmail);
+      }
       setError(
         err instanceof Error
           ? err.message
-          : 'تعذر تسجيل الدخول. يرجى التحقق من البيانات والمحاولة مرة أخرى.'
+          : 'تعذر إتمام العملية. يرجى التحقق من البيانات والمحاولة مرة أخرى.'
       );
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleResendConfirmation = async () => {
+    const targetEmail = (pendingConfirmEmail || email).trim().toLowerCase();
+    if (!isValidEmailFormat(targetEmail)) {
+      setError('يرجى إدخال البريد الإلكتروني لإعادة إرسال رابط التفعيل.');
+      return;
+    }
+
+    setResendingConfirm(true);
+    setError(null);
+    try {
+      await resendConfirmationEmail(targetEmail);
+      setInfoMsg(`تمت إعادة إرسال رابط تفعيل البريد الإلكتروني إلى ${targetEmail}.`);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'تعذر إعادة إرسال رابط التفعيل حالياً.'
+      );
+    } finally {
+      setResendingConfirm(false);
     }
   };
 
@@ -115,30 +178,24 @@ export const AdminLoginView: React.FC<AdminLoginViewProps> = ({
     setInfoMsg(null);
     const normalizedEmail = email.trim().toLowerCase();
     if (!isValidEmailFormat(normalizedEmail)) {
-      setError('أدخل البريد الإلكتروني للمسؤول أولاً لإرسال رابط إعادة تعيين كلمة المرور.');
+      setError('أدخل البريد الإلكتروني أولاً لإرسال رابط إعادة تعيين كلمة المرور.');
       return;
     }
 
     setResetSending(true);
     try {
-      const sb = await getSupabaseBrowserClient();
-      if (!sb) {
-        setError('تعذر الاتصال بخدمة Supabase حالياً.');
-        return;
-      }
-      const { error: resetErr } = await sb.auth.resetPasswordForEmail(normalizedEmail, {
-        redirectTo: `${window.location.origin}/admin`,
-      });
-      if (resetErr) {
-        throw resetErr;
-      }
+      await sendPasswordReset(normalizedEmail);
       setInfoMsg('إذا كان البريد مسجلاً، فقد تم إرسال رابط إعادة تعيين كلمة المرور إليه.');
-    } catch {
-      setError('تعذر إرسال رابط إعادة تعيين كلمة المرور حالياً.');
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'تعذر إرسال رابط إعادة تعيين كلمة المرور حالياً.'
+      );
     } finally {
       setResetSending(false);
     }
   };
+
+  const displayError = error || configWarning;
 
   return (
     <div dir="rtl" className="min-h-screen bg-slate-50 flex flex-col">
@@ -160,39 +217,126 @@ export const AdminLoginView: React.FC<AdminLoginViewProps> = ({
         <div className="w-full max-w-md space-y-6">
           <div className="text-center space-y-2">
             <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-[#0F2744] text-white">
-              <Lock className="h-5 w-5" />
+              {mode === 'login' ? <Lock className="h-5 w-5" /> : <UserPlus className="h-5 w-5" />}
             </div>
-            <h1 className="text-2xl font-bold text-[#0F2744]">تسجيل دخول الإدارة</h1>
+            <h1 className="text-2xl font-bold text-[#0F2744]">
+              {mode === 'login' ? 'تسجيل الدخول إلى البوابة' : 'إنشاء حساب موظف جديد'}
+            </h1>
             <p className="text-sm text-slate-600">
-              الدخول مقتصر على المسؤول المعتمد عبر البريد الإلكتروني وكلمة المرور الخاصة به.
+              {mode === 'login'
+                ? 'سجّل الدخول بحساب الإدارة أو حساب الموظف لمتابعة البيانات.'
+                : 'يتم إنشاء الحساب بصلاحية موظف قياسية عبر Supabase Auth.'}
             </p>
           </div>
 
           <Card className="border-slate-200 bg-white shadow-sm">
             <CardContent className="p-6 sm:p-8 space-y-5">
-              {error && (
+              {/* Mode Switcher Tabs */}
+              <div className="grid grid-cols-2 rounded-lg bg-slate-100 p-1">
+                <button
+                  type="button"
+                  onClick={() => switchMode('login')}
+                  className={`rounded-md py-2 text-sm font-semibold transition-colors cursor-pointer ${
+                    mode === 'login'
+                      ? 'bg-white text-[#0F2744] shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  تسجيل الدخول
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchMode('register')}
+                  className={`rounded-md py-2 text-sm font-semibold transition-colors cursor-pointer ${
+                    mode === 'register'
+                      ? 'bg-white text-[#0F2744] shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  إنشاء حساب جديد
+                </button>
+              </div>
+
+              {displayError && (
                 <div
                   role="alert"
-                  className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 p-3.5 text-sm text-red-800 leading-relaxed"
+                  className="flex flex-col gap-2 rounded-lg border border-red-200 bg-red-50 p-3.5 text-sm text-red-800 leading-relaxed"
                 >
-                  <AlertCircle className="h-5 w-5 shrink-0 text-red-600 mt-0.5" />
-                  <span>{error}</span>
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle className="h-5 w-5 shrink-0 text-red-600 mt-0.5" />
+                    <span>{displayError}</span>
+                  </div>
+                  {pendingConfirmEmail && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={resendingConfirm}
+                      onClick={() => void handleResendConfirmation()}
+                      className="self-start bg-white text-xs"
+                    >
+                      {resendingConfirm ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <MailCheck className="h-3.5 w-3.5" />
+                      )}
+                      إعادة إرسال رابط التفعيل
+                    </Button>
+                  )}
                 </div>
               )}
 
               {infoMsg && (
                 <div
                   role="status"
-                  className="flex items-start gap-2.5 rounded-lg border border-emerald-200 bg-emerald-50 p-3.5 text-sm text-emerald-800 leading-relaxed"
+                  className="flex flex-col gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3.5 text-sm text-emerald-800 leading-relaxed"
                 >
-                  <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-600 mt-0.5" />
-                  <span>{infoMsg}</span>
+                  <div className="flex items-start gap-2.5">
+                    <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-600 mt-0.5" />
+                    <span>{infoMsg}</span>
+                  </div>
+                  {pendingConfirmEmail && !error && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={resendingConfirm}
+                      onClick={() => void handleResendConfirmation()}
+                      className="self-start bg-white text-xs"
+                    >
+                      {resendingConfirm ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <MailCheck className="h-3.5 w-3.5" />
+                      )}
+                      إعادة إرسال رابط التفعيل
+                    </Button>
+                  )}
                 </div>
               )}
 
-              <form onSubmit={handleEmailPasswordLogin} className="space-y-4" noValidate>
+              <form onSubmit={handleSubmit} className="space-y-4" noValidate>
+                {mode === 'register' && (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="auth-fullname">الاسم الكامل</Label>
+                    <Input
+                      id="auth-fullname"
+                      type="text"
+                      autoComplete="name"
+                      value={fullName}
+                      onChange={(e) => {
+                        setFullName(e.target.value);
+                        if (error) setError(null);
+                      }}
+                      placeholder="مثال: سارة أحمد محمود"
+                      disabled={loading}
+                      required
+                    />
+                  </div>
+                )}
+
                 <div className="space-y-1.5">
-                  <Label htmlFor="admin-email">البريد الإلكتروني للمسؤول</Label>
+                  <Label htmlFor="admin-email">البريد الإلكتروني</Label>
                   <Input
                     id="admin-email"
                     type="email"
@@ -203,7 +347,7 @@ export const AdminLoginView: React.FC<AdminLoginViewProps> = ({
                       setEmail(e.target.value);
                       if (error) setError(null);
                     }}
-                    placeholder="hr.kmlco@gmail.com"
+                    placeholder="name@safari-solutions.com"
                     disabled={loading}
                     required
                   />
@@ -212,21 +356,23 @@ export const AdminLoginView: React.FC<AdminLoginViewProps> = ({
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
                     <Label htmlFor="admin-password">كلمة المرور</Label>
-                    <button
-                      type="button"
-                      onClick={handlePasswordReset}
-                      disabled={resetSending || loading}
-                      className="text-xs font-semibold text-[#0F2744] hover:underline cursor-pointer disabled:opacity-50"
-                    >
-                      {resetSending ? 'جاري الإرسال...' : 'نسيت كلمة المرور؟'}
-                    </button>
+                    {mode === 'login' && (
+                      <button
+                        type="button"
+                        onClick={handlePasswordReset}
+                        disabled={resetSending || loading}
+                        className="text-xs font-semibold text-[#0F2744] hover:underline cursor-pointer disabled:opacity-50"
+                      >
+                        {resetSending ? 'جاري الإرسال...' : 'نسيت كلمة المرور؟'}
+                      </button>
+                    )}
                   </div>
                   <div className="relative">
                     <Input
                       id="admin-password"
                       type={showPassword ? 'text' : 'password'}
                       dir="ltr"
-                      autoComplete="current-password"
+                      autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
                       value={password}
                       onChange={(e) => {
                         setPassword(e.target.value);
@@ -252,6 +398,26 @@ export const AdminLoginView: React.FC<AdminLoginViewProps> = ({
                   </div>
                 </div>
 
+                {mode === 'register' && (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="auth-confirm-password">تأكيد كلمة المرور</Label>
+                    <Input
+                      id="auth-confirm-password"
+                      type={showPassword ? 'text' : 'password'}
+                      dir="ltr"
+                      autoComplete="new-password"
+                      value={confirmPassword}
+                      onChange={(e) => {
+                        setConfirmPassword(e.target.value);
+                        if (error) setError(null);
+                      }}
+                      placeholder="••••••••"
+                      disabled={loading}
+                      required
+                    />
+                  </div>
+                )}
+
                 <Button
                   type="submit"
                   size="lg"
@@ -261,19 +427,26 @@ export const AdminLoginView: React.FC<AdminLoginViewProps> = ({
                   {loading ? (
                     <>
                       <Loader2 className="h-5 w-5 animate-spin" />
-                      جاري التحقق من البيانات...
+                      {mode === 'login' ? 'جاري تسجيل الدخول...' : 'جاري إنشاء الحساب...'}
                     </>
-                  ) : (
+                  ) : mode === 'login' ? (
                     <>
                       <KeyRound className="h-4 w-4" />
                       تسجيل الدخول
+                    </>
+                  ) : (
+                    <>
+                      <UserPlus className="h-4 w-4" />
+                      إنشاء حساب موظف
                     </>
                   )}
                 </Button>
               </form>
 
               <p className="text-xs text-center text-slate-500 leading-relaxed pt-1">
-                لا يتوفر إنشاء حسابات إدارية من هذه الصفحة؛ يتم إنشاء وتحديد بيانات المسؤول من إعدادات النظام فقط.
+                {mode === 'register'
+                  ? 'تُنشأ الحسابات الجديدة بصلاحية موظف قياسية فقط، وتُدار صلاحيات الإدارة حصراً من قِبل المسؤول الأعلى.'
+                  : 'الحسابات الجديدة تُمنح صلاحية موظف افتراضياً ولا تصل للوحة الإدارة إلا بعد اعتمادها من المسؤول الأعلى.'}
               </p>
             </CardContent>
           </Card>

@@ -44,11 +44,22 @@ export interface AttendanceSettings {
   updatedAt?: TimestampValue;
 }
 
+export type UserRole = 'super_admin' | 'admin' | 'employee';
+
 export interface AdminUser {
   id: string;
   email: string;
   role: 'super_admin' | 'admin';
   createdAt?: TimestampValue;
+}
+
+export interface UserProfile {
+  id: string;
+  email: string;
+  fullName: string;
+  role: UserRole;
+  createdAt?: TimestampValue;
+  updatedAt?: TimestampValue;
 }
 
 export interface AuditLog {
